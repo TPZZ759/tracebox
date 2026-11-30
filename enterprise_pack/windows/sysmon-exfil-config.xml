@@ -1,0 +1,100 @@
+<Sysmon schemaversion="4.90">
+  <!-- tracebox — Low-Noise Exfiltration & LOLBin Sysmon Configuration -->
+  <HashAlgorithms>sha256</HashAlgorithms>
+  <CheckRevocation/>
+
+  <EventFiltering>
+    <!-- ProcessCreate (Event ID 1): LOLBins, archiving tools, cloud sync, and suspicious staging -->
+    <RuleGroup name="Tracebox_Exfil_ProcessCreate" groupRelation="or">
+      <ProcessCreate onmatch="include">
+        <Image name="Exfil_Rclone" condition="end with">\rclone.exe</Image>
+        <Image name="Exfil_7zip" condition="end with">\7z.exe</Image>
+        <Image name="Exfil_Tar" condition="end with">\tar.exe</Image>
+        <Image name="Exfil_Curl" condition="end with">\curl.exe</Image>
+        <Image name="Exfil_Certutil" condition="end with">\certutil.exe</Image>
+        <Rule name="Exfil_PowerShell_Staging" groupRelation="and">
+          <Image condition="end with">\powershell.exe</Image>
+          <CommandLine condition="contains any">Compress-Archive;Invoke-WebRequest;Invoke-RestMethod;FromBase64String;-EncodedCommand;rclone;tracebox_sim_exfil_worker</CommandLine>
+        </Rule>
+        <Rule name="Exfil_Pwsh_Staging" groupRelation="and">
+          <Image condition="end with">\pwsh.exe</Image>
+          <CommandLine condition="contains any">Compress-Archive;Invoke-WebRequest;Invoke-RestMethod;-EncodedCommand;rclone</CommandLine>
+        </Rule>
+        <Rule name="Exfil_Python_Worker" groupRelation="and">
+          <Image condition="end with">\python.exe</Image>
+          <CommandLine condition="contains any">tracebox_sim_exfil_worker;shared_drive;HNW_Client;http.client;requests</CommandLine>
+        </Rule>
+        <Rule name="Exfil_OneDrive_CLI" groupRelation="and">
+          <Image condition="end with">\OneDrive.exe</Image>
+          <CommandLine condition="contains any">/background;/configure;shared_drive</CommandLine>
+        </Rule>
+      </ProcessCreate>
+    </RuleGroup>
+
+    <!-- NetworkConnect (Event ID 3): Outbound transfers from LOLBins, scripting engines, and sync tools -->
+    <RuleGroup name="Tracebox_Exfil_NetworkConnect_Include" groupRelation="or">
+      <NetworkConnect onmatch="include">
+        <Rule name="Net_Rclone_Outbound" groupRelation="and">
+          <Initiated condition="is">true</Initiated>
+          <Image condition="end with">\rclone.exe</Image>
+        </Rule>
+        <Rule name="Net_PowerShell_Outbound" groupRelation="and">
+          <Initiated condition="is">true</Initiated>
+          <Image condition="end with">\powershell.exe</Image>
+        </Rule>
+        <Rule name="Net_Pwsh_Outbound" groupRelation="and">
+          <Initiated condition="is">true</Initiated>
+          <Image condition="end with">\pwsh.exe</Image>
+        </Rule>
+        <Rule name="Net_Curl_Outbound" groupRelation="and">
+          <Initiated condition="is">true</Initiated>
+          <Image condition="end with">\curl.exe</Image>
+        </Rule>
+        <Rule name="Net_Python_Outbound" groupRelation="and">
+          <Initiated condition="is">true</Initiated>
+          <Image condition="end with">\python.exe</Image>
+        </Rule>
+        <Rule name="Net_OneDrive_Outbound" groupRelation="and">
+          <Initiated condition="is">true</Initiated>
+          <Image condition="end with">\OneDrive.exe</Image>
+        </Rule>
+      </NetworkConnect>
+    </RuleGroup>
+
+    <RuleGroup name="Tracebox_Exfil_NetworkConnect_Exclude" groupRelation="or">
+      <NetworkConnect onmatch="exclude">
+        <DestinationIp condition="is">127.0.0.1</DestinationIp>
+        <DestinationIp condition="is">::1</DestinationIp>
+      </NetworkConnect>
+    </RuleGroup>
+
+    <!-- FileCreate (Event ID 11): Bulk archive and CSV staging in temp/public/shared directories -->
+    <RuleGroup name="Tracebox_Exfil_FileCreate" groupRelation="or">
+      <FileCreate onmatch="include">
+        <Rule name="Stage_7z_In_StagingDir" groupRelation="and">
+          <TargetFilename condition="contains any">\Temp\;\Users\Public\;\ProgramData\;\shared_drive\</TargetFilename>
+          <TargetFilename condition="end with">.7z</TargetFilename>
+        </Rule>
+        <Rule name="Stage_Zip_In_StagingDir" groupRelation="and">
+          <TargetFilename condition="contains any">\Temp\;\Users\Public\;\ProgramData\;\shared_drive\</TargetFilename>
+          <TargetFilename condition="end with">.zip</TargetFilename>
+        </Rule>
+        <Rule name="Stage_Csv_In_StagingDir" groupRelation="and">
+          <TargetFilename condition="contains any">\Temp\;\Users\Public\;\ProgramData\;\shared_drive\</TargetFilename>
+          <TargetFilename condition="end with">.csv</TargetFilename>
+        </Rule>
+      </FileCreate>
+    </RuleGroup>
+
+    <!-- DnsQuery (Event ID 22): External storage domains and DNS queries from exfil tooling -->
+    <RuleGroup name="Tracebox_Exfil_DnsQuery" groupRelation="or">
+      <DnsQuery onmatch="include">
+        <Image name="Dns_Rclone" condition="end with">\rclone.exe</Image>
+        <Image name="Dns_PowerShell" condition="end with">\powershell.exe</Image>
+        <Image name="Dns_Curl" condition="end with">\curl.exe</Image>
+        <Image name="Dns_Python" condition="end with">\python.exe</Image>
+        <QueryName name="Dns_CloudTransfer" condition="contains any">mega.nz;transfer.sh;dropboxapi.com;rclone.org;wetransfer.com;onedrive.live.com</QueryName>
+      </DnsQuery>
+    </RuleGroup>
+  </EventFiltering>
+</Sysmon>

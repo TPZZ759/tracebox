@@ -1,0 +1,95 @@
+# tracebox — Financial Services Data Exfiltration Falco Ruleset
+# Target: Wealth management & stockbroking Linux hosts / Kubernetes workloads
+
+- list: tracebox_db_dump_binaries
+  items: [pg_dump, pg_dumpall, mysqldump, sqlite3, sqlcmd, bcp]
+
+- list: tracebox_archive_binaries
+  items: [tar, 7z, 7za, zip, gzip, zstd]
+
+- list: tracebox_exfil_lolbins
+  items: [rclone, curl, wget, nc, ncat, socat]
+
+- list: tracebox_staging_dirs
+  items: [/tmp, /dev/shm, /var/tmp]
+
+- list: tracebox_honey_files
+  items:
+    - 2026_HNW_Client_Master_Export.csv
+    - prod_trading_api_keys.env
+    - board_ma_confidential_brief.txt
+
+- list: tracebox_secret_allowlist_procs
+  items: [sshd, vault, tracebox-engine, systemd, sudo]
+
+- macro: tracebox_outbound_external
+  condition: >
+    evt.type=connect and evt.dir=< and
+    fd.typechar=4 and
+    not fd.snet in (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8)
+
+- rule: tracebox Unauthorized Database Dump Utility
+  desc: Detects invocation of database dump utilities outside approved backup automation.
+  condition: >
+    spawned_process and
+    proc.name in (tracebox_db_dump_binaries) and
+    not user.name in (postgres, backup-svc)
+  output: >
+    Unauthorized DB dump utility launched
+    (user=%user.name proc=%proc.name cmdline=%proc.cmdline parent=%proc.pname container=%container.name)
+  priority: CRITICAL
+  tags: [tracebox, financial_services, mitre_collection, mitre_exfiltration]
+
+- rule: tracebox Archive Creation in Staging Directory
+  desc: Detects creation of compressed archives inside volatile temp or shared-memory directories.
+  condition: >
+    spawned_process and
+    proc.name in (tracebox_archive_binaries) and
+    (proc.cmdline pmatch (tracebox_staging_dirs) or proc.cwd in (tracebox_staging_dirs))
+  output: >
+    Archive staging detected in temporary directory
+    (user=%user.name proc=%proc.name cwd=%proc.cwd cmdline=%proc.cmdline container=%container.name)
+  priority: HIGH
+  tags: [tracebox, financial_services, mitre_collection]
+
+- rule: tracebox Credential Store or Honey File Read
+  desc: Detects non-allowlisted processes reading private keys, credential stores, or planted tracebox honey-files.
+  condition: >
+    open_read and
+    not proc.name in (tracebox_secret_allowlist_procs) and
+    (
+      fd.filename in (tracebox_honey_files) or
+      fd.name startswith /etc/tracebox/keys/ or
+      fd.name startswith /var/lib/tracebox/honey/ or
+      fd.name startswith /var/run/secrets/kubernetes.io/serviceaccount/ or
+      fd.name = /etc/shadow
+    )
+  output: >
+    Sensitive credential or honey-file read by unauthorized process
+    (user=%user.name proc=%proc.name file=%fd.name cmdline=%proc.cmdline container=%container.name)
+  priority: CRITICAL
+  tags: [tracebox, financial_services, mitre_credential_access, mitre_collection]
+
+- rule: tracebox High-Entropy Outbound Staging and LOLBin Transfer
+  desc: Detects LOLBin network transfers to external endpoints or encoded/archived payload staging.
+  condition: >
+    (
+      tracebox_outbound_external and
+      proc.name in (tracebox_exfil_lolbins)
+    ) or (
+      spawned_process and
+      proc.name in (tracebox_exfil_lolbins) and
+      (
+        proc.cmdline contains "base64" or
+        proc.cmdline contains ".7z" or
+        proc.cmdline contains ".zip" or
+        proc.cmdline contains ".csv" or
+        proc.cmdline contains "copy " or
+        proc.cmdline contains "sync "
+      )
+    )
+  output: >
+    Suspicious outbound staging or LOLBin exfiltration attempt
+    (user=%user.name proc=%proc.name cmdline=%proc.cmdline dest=%fd.rip:%fd.rport container=%container.name)
+  priority: CRITICAL
+  tags: [tracebox, financial_services, mitre_exfiltration]

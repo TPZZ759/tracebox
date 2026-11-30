@@ -1,0 +1,97 @@
+name: Custom.Windows.Hunt.FinancialDataExfiltration
+description: |
+  tracebox Windows endpoint hunt for bulk archive staging, cloud-sync/browser
+  exfiltration traces, suspicious scheduled tasks, and access to planted honey-files.
+author: tracebox Security Engineering
+type: CLIENT
+
+parameters:
+  - name: LookbackHours
+    default: "48"
+    type: int
+    description: Hours back from collection time to flag recently staged files and honey-file touches.
+  - name: MinArchiveSizeBytes
+    default: "1048576"
+    type: int
+    description: Minimum file size in bytes for bulk archive/CSV staging alerts (default 1 MB).
+  - name: HoneyFileGlob
+    default: 'C:\**\{2026_HNW_Client_Master_Export.csv,prod_trading_api_keys.env,board_ma_confidential_brief.txt}'
+    description: Glob pattern matching deployed tracebox honey-canary decoy files.
+
+sources:
+  - name: StagedArchivesAndExports
+    description: Locate recently created or modified bulk archives and CSV exports in staging paths.
+    query: |
+      LET cutoff = now() - (LookbackHours * 3600)
+      SELECT OSPath, Name, Size, Mtime, Ctime,
+             hash(path=OSPath).SHA256 AS SHA256
+      FROM glob(globs=[
+        'C:\Users\*\AppData\Local\Temp\**\*.{7z,zip,csv}',
+        'C:\Users\Public\**\*.{7z,zip,csv}',
+        'C:\ProgramData\**\*.{7z,zip,csv}',
+        'C:\Windows\Temp\**\*.{7z,zip,csv}'
+      ])
+      WHERE Size >= MinArchiveSizeBytes
+        AND Mtime >= cutoff
+
+  - name: CloudSyncAndBrowserExfil
+    description: Identify rclone configs, OneDrive sync logs, and browser transfers to external cloud storage.
+    query: |
+      LET rclone_artifacts = SELECT 'rclone_config' AS ArtifactType,
+             OSPath, Size, Mtime,
+             read_file(filename=OSPath, length=4096) AS Preview
+      FROM glob(globs=[
+        'C:\Users\*\AppData\Roaming\rclone\rclone.conf',
+        'C:\Users\*\.config\rclone\rclone.conf',
+        'C:\Users\*\AppData\Local\Microsoft\OneDrive\logs\**\*.log'
+      ])
+      WHERE Mtime >= now() - (LookbackHours * 3600)
+
+      LET browser_uploads = SELECT * FROM foreach(
+        row={
+          SELECT OSPath AS HistoryDB
+          FROM glob(globs=[
+            'C:\Users\*\AppData\Local\Google\Chrome\User Data\*\History',
+            'C:\Users\*\AppData\Local\Microsoft\Edge\User Data\*\History'
+          ])
+        },
+        query={
+          SELECT 'browser_cloud_history' AS ArtifactType,
+                 HistoryDB AS OSPath,
+                 0 AS Size,
+                 timestamp(winfiletime=last_visit_time * 10) AS Mtime,
+                 url AS Preview
+          FROM sqlite(
+            file=HistoryDB,
+            query="SELECT url, title, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT 500"
+          )
+          WHERE url =~ '(?i)(mega\.nz|transfer\.sh|dropbox\.com|wetransfer\.com|onedrive\.live\.com|drive\.google\.com)'
+        }
+      )
+
+      SELECT * FROM chain(a=rclone_artifacts, b=browser_uploads)
+
+  - name: SuspiciousScheduledTasks
+    description: Detect Windows scheduled tasks invoking LOLBins, archivers, or exfiltration scripts.
+    query: |
+      SELECT OSPath AS TaskFile,
+             Mtime,
+             parse_xml(file=OSPath).Task.Actions.Exec.Command AS Command,
+             parse_xml(file=OSPath).Task.Actions.Exec.Arguments AS Arguments
+      FROM glob(globs=['C:\Windows\System32\Tasks\**'])
+      WHERE NOT IsDir
+        AND (
+          Command =~ '(?i)(rclone|powershell|pwsh|curl|7z|tar|python|cmd)'
+          OR Arguments =~ '(?i)(rclone|Compress-Archive|Invoke-WebRequest|-EncodedCommand|tracebox_sim_exfil_worker|shared_drive)'
+        )
+
+  - name: HoneyFileAccessAudit
+    description: Detect recent access or modification timestamps on planted tracebox honey-canary files.
+    query: |
+      LET cutoff = now() - (LookbackHours * 3600)
+      SELECT OSPath, Name, Size, Atime, Mtime, Ctime,
+             hash(path=OSPath).SHA256 AS SHA256,
+             if(condition=(Atime >= cutoff OR Mtime >= cutoff),
+                then='CANARY_TOUCHED',
+                else='INTACT') AS CanaryStatus
+      FROM glob(globs=[HoneyFileGlob])

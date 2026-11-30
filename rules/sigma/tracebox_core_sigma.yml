@@ -1,0 +1,683 @@
+title: Browser Spawning Command or Script Shell
+id: tracebox-sigma-001
+status: stable
+description: Detects a web browser process spawning a Windows command shell, script interpreter, or living-off-the-land binary indicative of drive-by exploitation or malicious download execution.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1204/002/
+tags:
+  - attack.execution
+  - attack.t1204.002
+  - attack.t1059
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_parent:
+    ParentImage|endswith:
+      - '\chrome.exe'
+      - '\brave.exe'
+      - '\msedge.exe'
+      - '\firefox.exe'
+      - '\opera.exe'
+      - '\vivaldi.exe'
+  selection_child:
+    Image|endswith:
+      - '\powershell.exe'
+      - '\pwsh.exe'
+      - '\cmd.exe'
+      - '\wscript.exe'
+      - '\cscript.exe'
+      - '\mshta.exe'
+      - '\certutil.exe'
+      - '\bitsadmin.exe'
+      - '\rclone.exe'
+  condition: selection_parent and selection_child
+falsepositives:
+  - Browser native messaging hosts invoking legitimate local scripts
+level: critical
+---
+title: Microsoft Office Spawning Script Interpreter
+id: tracebox-sigma-002
+status: stable
+description: Detects Microsoft Office or PDF reader applications spawning a script engine or proxy execution binary commonly abused by malicious macros and weaponized documents.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1204/002/
+tags:
+  - attack.execution
+  - attack.t1204.002
+  - attack.t1059
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_parent:
+    ParentImage|endswith:
+      - '\winword.exe'
+      - '\excel.exe'
+      - '\outlook.exe'
+      - '\powerpnt.exe'
+      - '\msaccess.exe'
+      - '\visio.exe'
+      - '\acrobat.exe'
+      - '\acrord32.exe'
+  selection_child:
+    Image|endswith:
+      - '\powershell.exe'
+      - '\pwsh.exe'
+      - '\cmd.exe'
+      - '\wscript.exe'
+      - '\cscript.exe'
+      - '\mshta.exe'
+      - '\rundll32.exe'
+      - '\regsvr32.exe'
+      - '\certutil.exe'
+  condition: selection_parent and selection_child
+falsepositives:
+  - Enterprise Office add-ins launching local helper scripts
+level: critical
+---
+title: Encoded PowerShell Execution
+id: tracebox-sigma-003
+status: stable
+description: Detects PowerShell invoked with Base64 encoded commands or explicit FromBase64String decoding to evade static command-line inspection.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1059/001/
+tags:
+  - attack.execution
+  - attack.t1059.001
+  - attack.defense_evasion
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_img:
+    Image|endswith:
+      - '\powershell.exe'
+      - '\pwsh.exe'
+  selection_cmd:
+    CommandLine|contains:
+      - ' -enc '
+      - ' -encodedcommand'
+      - ' -ec '
+      - 'FromBase64String'
+      - '::FromBase64String('
+  condition: selection_img and selection_cmd
+falsepositives:
+  - Administrative orchestration tools passing base64-encoded bootstrap commands
+level: high
+---
+title: PowerShell Download Cradle Execution
+id: tracebox-sigma-004
+status: stable
+description: Detects PowerShell download cradles using WebClient, Invoke-WebRequest, or BITS paired with remote URLs or in-memory Invoke-Expression execution.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1059/001/
+  - https://attack.mitre.org/techniques/T1105/
+tags:
+  - attack.execution
+  - attack.command_and_control
+  - attack.t1059.001
+  - attack.t1105
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_cradle:
+    CommandLine|contains:
+      - 'DownloadString('
+      - 'DownloadFile('
+      - 'Net.WebClient'
+      - 'Invoke-WebRequest'
+      - 'Start-BitsTransfer'
+      - 'Invoke-RestMethod'
+  selection_exec:
+    CommandLine|contains:
+      - 'IEX'
+      - 'Invoke-Expression'
+      - 'http://'
+      - 'https://'
+  filter_tracebox:
+    CommandLine|contains:
+      - 'Get-AuthenticodeSignature'
+      - 'Get-DnsClientCache'
+      - 'Get-ScheduledTask'
+  condition: selection_cradle and selection_exec and not filter_tracebox
+falsepositives:
+  - Package manager installation scripts (Chocolatey, Scoop, Winget bootstraps)
+level: critical
+---
+title: PowerShell AMSI Bypass Attempt
+id: tracebox-sigma-005
+status: stable
+description: Detects attempts to tamper with or disable the Antimalware Scan Interface (AMSI) via reflection against AmsiUtils, amsiInitFailed, or AmsiScanBuffer.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1562/001/
+tags:
+  - attack.defense_evasion
+  - attack.t1562.001
+logsource:
+  category: ps_script
+  product: windows
+detection:
+  selection_cmd:
+    CommandLine|contains:
+      - 'AmsiUtils'
+      - 'amsiInitFailed'
+      - 'AmsiScanBuffer'
+      - 'amsiContext'
+  selection_script:
+    ScriptBlockText|contains:
+      - 'AmsiUtils'
+      - 'amsiInitFailed'
+      - 'AmsiScanBuffer'
+      - 'amsiContext'
+  condition: 1 of selection_*
+falsepositives:
+  - Security research or authorized red-team validation
+level: critical
+---
+title: Certutil Download or Decode Abuse
+id: tracebox-sigma-006
+status: stable
+description: Detects abuse of certutil.exe to download remote payloads (-urlcache, -verifyctl) or decode obfuscated payloads (-decode, -decodehex).
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1105/
+tags:
+  - attack.command_and_control
+  - attack.defense_evasion
+  - attack.t1105
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_img:
+    Image|endswith: '\certutil.exe'
+  selection_flags:
+    CommandLine|contains:
+      - '-urlcache'
+      - '/urlcache'
+      - '-decode'
+      - '/decode'
+      - '-decodehex'
+      - '-verifyctl'
+      - 'http://'
+      - 'https://'
+  condition: selection_img and selection_flags
+falsepositives:
+  - Certificate troubleshooting by PKI administrators
+level: high
+---
+title: Bitsadmin File Transfer Abuse
+id: tracebox-sigma-007
+status: stable
+description: Detects abuse of bitsadmin.exe to download malicious binaries, stage files, or persist via BITS job notification commands.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1197/
+tags:
+  - attack.defense_evasion
+  - attack.persistence
+  - attack.t1197
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_img:
+    Image|endswith: '\bitsadmin.exe'
+  selection_flags:
+    CommandLine|contains:
+      - '/transfer'
+      - '/addfile'
+      - '/create'
+      - '/setnotifycmdline'
+      - 'http://'
+      - 'https://'
+  condition: selection_img and selection_flags
+falsepositives:
+  - Legacy software updaters using bitsadmin CLI
+level: high
+---
+title: Rclone Cloud Exfiltration Execution
+id: tracebox-sigma-008
+status: stable
+description: Detects execution of rclone.exe or rclone sync/copy/move commands commonly used by ransomware and insider threats for high-speed cloud exfiltration.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1567/002/
+tags:
+  - attack.exfiltration
+  - attack.t1567.002
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_img:
+    Image|endswith: '\rclone.exe'
+  selection_copy:
+    CommandLine|contains|all:
+      - 'rclone'
+      - 'copy'
+  selection_sync:
+    CommandLine|contains|all:
+      - 'rclone'
+      - 'sync'
+  selection_move:
+    CommandLine|contains|all:
+      - 'rclone'
+      - 'move'
+  condition: 1 of selection_*
+falsepositives:
+  - Authorized cloud backup workflows using rclone
+level: critical
+---
+title: Scheduled Task Persistence via Schtasks
+id: tracebox-sigma-009
+status: stable
+description: Detects creation of a Windows Scheduled Task via schtasks.exe to establish persistent or privilege-escalated execution.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1053/005/
+tags:
+  - attack.persistence
+  - attack.execution
+  - attack.t1053.005
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_img:
+    Image|endswith: '\schtasks.exe'
+  selection_create:
+    CommandLine|contains:
+      - '/create'
+      - '-create'
+  filter_tracebox:
+    CommandLine|contains:
+      - 'Tracebox-SecTail'
+  condition: selection_img and selection_create and not filter_tracebox
+falsepositives:
+  - Legitimate software installers registering periodic update tasks
+level: high
+---
+title: Registry Run-Key Persistence Modification
+id: tracebox-sigma-010
+status: stable
+description: Detects command-line modification of Windows CurrentVersion Run or RunOnce registry keys for logon persistence.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1547/001/
+tags:
+  - attack.persistence
+  - attack.t1547.001
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_tool:
+    Image|endswith:
+      - '\reg.exe'
+      - '\powershell.exe'
+      - '\pwsh.exe'
+      - '\cmd.exe'
+  selection_key:
+    CommandLine|contains:
+      - '\CurrentVersion\Run'
+      - '\CurrentVersion\RunOnce'
+  selection_write:
+    CommandLine|contains:
+      - ' add '
+      - 'Set-ItemProperty'
+      - 'New-ItemProperty'
+      - '/v '
+  condition: selection_tool and selection_key and selection_write
+falsepositives:
+  - Legitimate application installers registering startup entries
+level: high
+---
+title: Volume Shadow Copy or Backup Deletion
+id: tracebox-sigma-011
+status: stable
+description: Detects ransomware and destructive wiper commands attempting to delete Volume Shadow Copies, Windows Backup catalogs, or disable recovery mode.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1490/
+tags:
+  - attack.impact
+  - attack.t1490
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_vss:
+    CommandLine|contains|all:
+      - 'vssadmin'
+      - 'delete'
+      - 'shadows'
+  selection_wmic:
+    CommandLine|contains|all:
+      - 'shadowcopy'
+      - 'delete'
+  selection_wbadmin:
+    CommandLine|contains|all:
+      - 'wbadmin'
+      - 'delete'
+      - 'catalog'
+  selection_bcd:
+    CommandLine|contains|all:
+      - 'bcdedit'
+      - 'recoveryenabled'
+      - 'no'
+  condition: 1 of selection_*
+falsepositives:
+  - None expected during normal workstation operation
+level: critical
+---
+title: Canary Vault File Read or Access (Event ID 4663)
+id: tracebox-sigma-012
+status: stable
+description: Detects kernel-verified NTFS SACL access (Windows Security Event ID 4663) targeting decoy files inside the Tracebox-Canary deception folder.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1005/
+tags:
+  - attack.collection
+  - attack.t1005
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4663
+    ObjectName|contains: 'Tracebox-Canary'
+  condition: selection
+falsepositives:
+  - Authorized security validation tests targeting the canary vault
+level: critical
+---
+title: Canary Vault File Creation or Staging (Sysmon ID 11)
+id: tracebox-sigma-013
+status: stable
+description: Detects Sysmon FileCreate (Event ID 11) creating, modifying, or staging files inside the Tracebox-Canary deception vault.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1005/
+tags:
+  - attack.collection
+  - attack.t1005
+logsource:
+  category: file_event
+  product: windows
+detection:
+  selection:
+    EventID: 11
+    TargetFilename|contains: 'Tracebox-Canary'
+  condition: selection
+falsepositives:
+  - Initial canary vault provisioning
+level: critical
+---
+title: Temp or Public Directory Archive Staging
+id: tracebox-sigma-014
+status: stable
+description: Detects creation of compressed archives (.7z, .zip, .rar) in user-writable temporary or Public staging directories prior to exfiltration.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1560/001/
+tags:
+  - attack.collection
+  - attack.t1560.001
+logsource:
+  category: file_event
+  product: windows
+detection:
+  selection_path:
+    TargetFilename|contains:
+      - '\Temp\'
+      - '\Users\Public\'
+      - '\AppData\Local\Temp\'
+  selection_ext:
+    TargetFilename|endswith:
+      - '.7z'
+      - '.zip'
+      - '.rar'
+  condition: selection_path and selection_ext
+falsepositives:
+  - Software installers extracting or packaging temporary archives
+level: medium
+---
+title: Unsigned or User-Writable Temp Path Execution
+id: tracebox-sigma-015
+status: stable
+description: Detects executable or script launches directly from user-writable Temp or Public staging folders commonly abused by droppers and masquerading payloads.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1036/
+tags:
+  - attack.defense_evasion
+  - attack.execution
+  - attack.t1036
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_path:
+    Image|contains:
+      - '\Users\Public\'
+      - '\AppData\Local\Temp\'
+      - '\Windows\Temp\'
+  selection_ext:
+    Image|endswith:
+      - '.exe'
+      - '.bat'
+      - '.cmd'
+      - '.vbs'
+      - '.ps1'
+      - '.scr'
+  filter_benign:
+    Image|contains:
+      - '\Temp\pytest-'
+      - 'installer'
+      - 'setup'
+      - 'update'
+  condition: selection_path and selection_ext and not filter_benign
+falsepositives:
+  - Self-extracting installers executing temporary helpers
+level: high
+---
+title: High-Entropy DNS Query or Tunneling Attempt
+id: tracebox-sigma-016
+status: stable
+description: Detects Sysmon Event ID 22 DNS queries containing high-Shannon-entropy or hex/base32 encoded subdomain labels indicative of DNS tunneling or DGA beacons.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1071/004/
+tags:
+  - attack.command_and_control
+  - attack.exfiltration
+  - attack.t1071.004
+logsource:
+  category: dns_query
+  product: windows
+detection:
+  selection_hex_tunnel:
+    EventID: 22
+    QueryName|re: '(?i)(?:^|\.)(?:[0-9a-f]{16,}|[a-z0-9]{22,})\.[a-z0-9-]+\.[a-z]{2,}$'
+  selection_entropy:
+    EventID: 22
+    DnsHighEntropy: 'true'
+  filter_benign_cdn:
+    QueryName|endswith:
+      - '.microsoft.com'
+      - '.windows.com'
+      - '.windowsupdate.com'
+      - '.googleapis.com'
+      - '.akamaiedge.net'
+      - '.cloudflare.net'
+  condition: 1 of selection_* and not filter_benign_cdn
+falsepositives:
+  - CDN edge-hash hostnames and anti-spam DNSBL queries
+level: high
+---
+title: Cloud File-Transfer or Tunneling Domain Resolution
+id: tracebox-sigma-017
+status: stable
+description: Detects DNS resolution of public cloud file-transfer, paste, or reverse-tunneling services frequently leveraged for unauthorized data exfiltration.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1567/
+tags:
+  - attack.exfiltration
+  - attack.t1567
+logsource:
+  category: dns_query
+  product: windows
+detection:
+  selection:
+    EventID: 22
+    QueryName|endswith:
+      - 'mega.nz'
+      - 'transfer.sh'
+      - 'ngrok.io'
+      - 'ngrok-free.app'
+      - 'trycloudflare.com'
+      - 'wetransfer.com'
+      - 'dropboxapi.com'
+      - 'pastebin.com'
+      - 'anonfiles.com'
+      - 'gofile.io'
+      - 'file.io'
+      - 'pixeldrain.com'
+  condition: selection
+falsepositives:
+  - Legitimate developer use of ngrok or authorized file sharing
+level: high
+---
+title: Local Discovery and Domain Reconnaissance Command
+id: tracebox-sigma-018
+status: stable
+description: Detects execution of built-in Windows discovery utilities (whoami, net, nltest, quser, systeminfo) with privilege or domain enumeration switches.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1033/
+tags:
+  - attack.discovery
+  - attack.t1033
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_img:
+    Image|endswith:
+      - '\whoami.exe'
+      - '\nltest.exe'
+      - '\net.exe'
+      - '\net1.exe'
+      - '\quser.exe'
+      - '\systeminfo.exe'
+  selection_cmd:
+    CommandLine|contains:
+      - '/all'
+      - '/groups'
+      - '/priv'
+      - '/domain'
+      - 'domain_trusts'
+      - 'dclist'
+      - 'localgroup administrators'
+      - 'user /domain'
+      - 'group "domain admins"'
+  condition: selection_img and selection_cmd
+falsepositives:
+  - System administrator diagnostics and logon inventory scripts
+level: medium
+---
+title: Failed Windows or RDP Logon Attempt (Event ID 4625)
+id: tracebox-sigma-019
+status: stable
+description: Detects failed Windows authentication or RDP logon attempts recorded as Security Event ID 4625 indicative of password spraying or credential brute force.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1110/
+tags:
+  - attack.credential_access
+  - attack.t1110
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4625
+  condition: selection
+falsepositives:
+  - Users mistyping local or network share credentials
+level: high
+---
+title: MSHTA, Rundll32, or Regsvr32 Proxy Execution
+id: tracebox-sigma-020
+status: stable
+description: Detects signed binary proxy execution via mshta.exe, rundll32.exe, or regsvr32.exe invoking remote scripts, inline JavaScript/VBScript, LSASS dumps, or Temp payloads.
+author: tracebox Research
+date: 2026-11-22
+references:
+  - https://attack.mitre.org/techniques/T1218/
+tags:
+  - attack.defense_evasion
+  - attack.execution
+  - attack.t1218
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_mshta:
+    Image|endswith: '\mshta.exe'
+    CommandLine|contains:
+      - 'http://'
+      - 'https://'
+      - 'javascript:'
+      - 'vbscript:'
+      - '.hta'
+  selection_rundll:
+    Image|endswith: '\rundll32.exe'
+    CommandLine|contains:
+      - 'javascript:'
+      - 'http://'
+      - 'https://'
+      - 'comsvcs'
+      - 'MiniDump'
+      - '\Temp\'
+      - '\Users\Public\'
+  selection_regsvr:
+    Image|endswith: '\regsvr32.exe'
+    CommandLine|contains:
+      - '/i:http'
+      - '/i:https'
+      - 'scrobj.dll'
+      - '/s /n /u'
+  condition: 1 of selection_*
+falsepositives:
+  - Rare enterprise installers invoking COM scriptlets
+level: high

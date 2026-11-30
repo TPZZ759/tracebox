@@ -1,0 +1,91 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: tracebox-block-unauthorized-egress
+  labels:
+    app.kubernetes.io/part-of: tracebox
+    tracebox.dev/tier: tier-1-deterministic
+    tracebox.dev/compliance: apra-cps234-network-egress
+spec:
+  kprobes:
+    - call: "tcp_connect"
+      syscall: false
+      args:
+        - index: 0
+          type: "sock"
+      selectors:
+        # Database engines must never initiate TCP egress outside RFC1918 / loopback
+        - matchBinaries:
+            - operator: "In"
+              values:
+                - "/usr/lib/postgresql/16/bin/postgres"
+                - "/usr/sbin/mysqld"
+                - "/usr/bin/redis-server"
+          matchArgs:
+            - index: 0
+              operator: "NotDAddr"
+              values:
+                - "10.0.0.0/8"
+                - "172.16.0.0/12"
+                - "192.168.0.0/16"
+                - "127.0.0.0/8"
+          matchActions:
+            - action: Sigkill
+
+        # Containerized API pods: hard-kill non-standard external ports outside RFC1918 + egress gateway
+        - matchNamespaces:
+            - namespace: Pid
+              operator: "NotIn"
+              values:
+                - "host_ns"
+          matchBinaries:
+            - operator: "In"
+              values:
+                - "/usr/bin/python3"
+                - "/usr/local/bin/python3"
+                - "/usr/bin/node"
+                - "/usr/bin/java"
+          matchArgs:
+            - index: 0
+              operator: "NotDAddr"
+              values:
+                - "10.0.0.0/8"
+                - "172.16.0.0/12"
+                - "192.168.0.0/16"
+                - "127.0.0.0/8"
+                - "203.0.113.0/24"
+            - index: 0
+              operator: "NotDPort"
+              values:
+                - "53"
+                - "443"
+          matchActions:
+            - action: Sigkill
+
+        # Containerized API pods: emit telemetry on external HTTPS bypassing the corporate egress proxy
+        - matchNamespaces:
+            - namespace: Pid
+              operator: "NotIn"
+              values:
+                - "host_ns"
+          matchBinaries:
+            - operator: "In"
+              values:
+                - "/usr/bin/python3"
+                - "/usr/local/bin/python3"
+                - "/usr/bin/node"
+          matchArgs:
+            - index: 0
+              operator: "NotDAddr"
+              values:
+                - "10.0.0.0/8"
+                - "172.16.0.0/12"
+                - "192.168.0.0/16"
+                - "127.0.0.0/8"
+                - "203.0.113.0/24"
+            - index: 0
+              operator: "DPort"
+              values:
+                - "443"
+          matchActions:
+            - action: Post

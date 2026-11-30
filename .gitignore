@@ -1,0 +1,48 @@
+# Runtime databases, local host logs & caches (never commit live host state)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/security_events_tail.json
+data/persistence_baseline.json
+data/tracebox_alerting.json
+data/mullvad_defense.json
+data/allowlist.json
+data/credential_guard.json
+scripts/guarddog-check.ps1
+logs/
+target_env/shared_drive/
+
+# Rust build artifacts (rebuilt locally via `cargo build --release`)
+rust-app/target/
+
+# Secrets & environment config
+.env
+.env.*
+*.pem
+*.key
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend build artifacts
+dashboard/node_modules/
+dashboard/dist/
+dashboard/.vite/
+npm-debug.log*
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

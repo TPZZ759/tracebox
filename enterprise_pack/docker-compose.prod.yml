@@ -1,0 +1,142 @@
+name: tracebox-prod
+
+services:
+  tracebox-engine:
+    image: ${TRACEBOX_ENGINE_IMAGE:-registry.internal/tracebox/engine:1.0.0}
+    container_name: tracebox-engine
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    environment:
+      TRACEBOX_ENV: production
+      TRACEBOX_HOST: "0.0.0.0"
+      TRACEBOX_PORT: "8787"
+      TRACEBOX_DB_PATH: /app/data/tracebox.db
+      TRACEBOX_API_TOKEN: ${TRACEBOX_API_TOKEN:?TRACEBOX_API_TOKEN must be set in environment}
+      TRACEBOX_AUDIT_CHAIN_MODE: strict
+      TRACEBOX_TIER1_AUTO_CONTAIN: "true"
+      TRACEBOX_TIER2_SOFT_CONTAIN: "true"
+      TRACEBOX_TIER3_HUMAN_APPROVAL: "true"
+      TRACEBOX_ZEEK_LOG_DIR: /var/log/zeek
+      # Optional AI Investigation / Policy Compiler credentials (falls back to offline deterministic engine if unset)
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      TRACEBOX_LLM_TIMEOUT_SEC: "12"
+    volumes:
+      - tracebox_data:/app/data
+      - zeek_logs:/var/log/zeek:ro
+    expose:
+      - "8787"
+    networks:
+      - tracebox_control_plane
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  tracebox-dashboard:
+    image: ${TRACEBOX_DASHBOARD_IMAGE:-registry.internal/tracebox/dashboard:1.0.0}
+    container_name: tracebox-dashboard
+    restart: unless-stopped
+    user: "101:101"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:noexec,nosuid,size=32m
+      - /var/cache/nginx:noexec,nosuid,size=32m
+      - /var/run:noexec,nosuid,size=8m
+    environment:
+      TRACEBOX_UPSTREAM_HTTP: http://tracebox-engine:8787
+      TRACEBOX_UPSTREAM_WS: ws://tracebox-engine:8787/ws/live
+    ports:
+      # Bind loopback only; terminate TLS at enterprise reverse proxy / WAF
+      - "127.0.0.1:${TRACEBOX_DASHBOARD_PORT:-5178}:8080"
+    depends_on:
+      tracebox-engine:
+        condition: service_healthy
+    networks:
+      - tracebox_ingress
+      - tracebox_control_plane
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  zeek:
+    image: ${ZEEK_IMAGE:-zeek/zeek:6.0}
+    container_name: tracebox-zeek-sensor
+    profiles:
+      - network-sensor
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    command:
+      - zeek
+      - -C
+      - -i
+      - ${ZEEK_INTERFACE:-eth0}
+      - policy/tuning/json-logs.zeek
+      - Log::default_logdir=/var/log/zeek
+    volumes:
+      - zeek_logs:/var/log/zeek
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  tracebox_data:
+    driver: local
+  zeek_logs:
+    driver: local
+
+networks:
+  tracebox_ingress:
+    driver: bridge
+  tracebox_control_plane:
+    driver: bridge
+    internal: true

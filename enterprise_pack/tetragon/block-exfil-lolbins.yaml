@@ -1,0 +1,77 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: tracebox-block-exfil-lolbins
+  labels:
+    app.kubernetes.io/part-of: tracebox
+    tracebox.dev/tier: tier-1-deterministic
+    tracebox.dev/compliance: acsc-e8-app-control
+spec:
+  kprobes:
+    - call: "sys_execve"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        # Block LOLBin exfiltration utilities spawned by web, API, or database runtimes
+        - matchBinaries:
+            - operator: "In"
+              followChildren: true
+              values:
+                - "/usr/sbin/nginx"
+                - "/usr/bin/python3"
+                - "/usr/local/bin/python3"
+                - "/usr/bin/node"
+                - "/usr/bin/java"
+                - "/usr/lib/postgresql/16/bin/postgres"
+                - "/usr/sbin/mysqld"
+          matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/rclone"
+                - "/nc"
+                - "/ncat"
+                - "/curl"
+                - "/wget"
+                - "/7z"
+                - "/tar"
+          matchActions:
+            - action: Override
+              argError: -1
+            - action: Sigkill
+
+        # Block LOLBin execution inside non-host container namespaces (app/web/DB pods)
+        - matchNamespaces:
+            - namespace: Pid
+              operator: "NotIn"
+              values:
+                - "host_ns"
+          matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/rclone"
+                - "/nc"
+                - "/ncat"
+                - "/curl"
+                - "/wget"
+                - "/7z"
+                - "/tar"
+          matchActions:
+            - action: Override
+              argError: -1
+            - action: Sigkill
+
+        # Block any binary or staged exfiltration payload executed from /tmp or /dev/shm
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/tmp/"
+                - "/dev/shm/"
+          matchActions:
+            - action: Override
+              argError: -1
+            - action: Sigkill

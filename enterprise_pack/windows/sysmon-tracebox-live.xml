@@ -1,0 +1,119 @@
+<Sysmon schemaversion="4.90">
+  <!-- tracebox v1.0 — High-Signal Kernel Telemetry (Zero Polling Blind Spots) -->
+  <HashAlgorithms>sha256</HashAlgorithms>
+  <CheckRevocation/>
+
+  <EventFiltering>
+    <!-- Event ID 1: ProcessCreate — LOLBins, script engines, user-writable paths, Office/Browser children -->
+    <RuleGroup name="Tracebox_ProcessCreate_Include" groupRelation="or">
+      <ProcessCreate onmatch="include">
+        <Image condition="end with">\powershell.exe</Image>
+        <Image condition="end with">\pwsh.exe</Image>
+        <Image condition="end with">\cmd.exe</Image>
+        <Image condition="end with">\python.exe</Image>
+        <Image condition="end with">\pythonw.exe</Image>
+        <Image condition="end with">\curl.exe</Image>
+        <Image condition="end with">\rclone.exe</Image>
+        <Image condition="end with">\7z.exe</Image>
+        <Image condition="end with">\tar.exe</Image>
+        <Image condition="end with">\certutil.exe</Image>
+        <Image condition="end with">\bitsadmin.exe</Image>
+        <Image condition="end with">\wscript.exe</Image>
+        <Image condition="end with">\cscript.exe</Image>
+        <Image condition="end with">\mshta.exe</Image>
+        <Image condition="end with">\rundll32.exe</Image>
+        <Image condition="end with">\regsvr32.exe</Image>
+        <Image condition="end with">\schtasks.exe</Image>
+        <Image condition="end with">\net.exe</Image>
+        <Image condition="end with">\net1.exe</Image>
+        <Image condition="end with">\whoami.exe</Image>
+        <Image condition="contains">\Temp\</Image>
+        <Image condition="contains">\Downloads\</Image>
+        <Image condition="contains">\Users\Public\</Image>
+        <ParentImage condition="end with">\winword.exe</ParentImage>
+        <ParentImage condition="end with">\excel.exe</ParentImage>
+        <ParentImage condition="end with">\outlook.exe</ParentImage>
+        <ParentImage condition="end with">\powerpnt.exe</ParentImage>
+        <ParentImage condition="end with">\Acrobat.exe</ParentImage>
+        <ParentImage condition="end with">\brave.exe</ParentImage>
+        <ParentImage condition="end with">\chrome.exe</ParentImage>
+        <ParentImage condition="end with">\msedge.exe</ParentImage>
+        <CommandLine condition="contains">Tracebox-Canary</CommandLine>
+        <CommandLine condition="contains">tracebox_live_exfil_probe</CommandLine>
+      </ProcessCreate>
+    </RuleGroup>
+
+    <RuleGroup name="Tracebox_ProcessCreate_Exclude" groupRelation="or">
+      <ProcessCreate onmatch="exclude">
+        <CommandLine condition="contains">security-tail-daemon.ps1</CommandLine>
+        <Image condition="end with">\conhost.exe</Image>
+      </ProcessCreate>
+    </RuleGroup>
+
+    <!-- Event ID 3: NetworkConnect — Outbound connections from scripting, LOLBins & user paths -->
+    <RuleGroup name="Tracebox_NetworkConnect_Include" groupRelation="or">
+      <NetworkConnect onmatch="include">
+        <Image condition="end with">\powershell.exe</Image>
+        <Image condition="end with">\pwsh.exe</Image>
+        <Image condition="end with">\cmd.exe</Image>
+        <Image condition="end with">\python.exe</Image>
+        <Image condition="end with">\curl.exe</Image>
+        <Image condition="end with">\rclone.exe</Image>
+        <Image condition="end with">\certutil.exe</Image>
+        <Image condition="end with">\mshta.exe</Image>
+        <Image condition="end with">\wscript.exe</Image>
+        <Image condition="contains">\Temp\</Image>
+        <Image condition="contains">\Downloads\</Image>
+        <Image condition="contains">\Users\Public\</Image>
+      </NetworkConnect>
+    </RuleGroup>
+
+    <RuleGroup name="Tracebox_NetworkConnect_Exclude" groupRelation="or">
+      <NetworkConnect onmatch="exclude">
+        <DestinationIp condition="is">127.0.0.1</DestinationIp>
+        <DestinationIp condition="is">::1</DestinationIp>
+      </NetworkConnect>
+    </RuleGroup>
+
+    <!-- Event ID 11: FileCreate — Canary Vault & staging archives/exports -->
+    <RuleGroup name="Tracebox_FileCreate_Include" groupRelation="or">
+      <FileCreate onmatch="include">
+        <TargetFilename condition="contains">Tracebox-Canary</TargetFilename>
+        <Rule name="Archive_Staging_7z" groupRelation="and">
+          <TargetFilename condition="contains any">\Temp\;\Users\Public\;\Downloads\</TargetFilename>
+          <TargetFilename condition="end with">.7z</TargetFilename>
+        </Rule>
+        <Rule name="Archive_Staging_Zip" groupRelation="and">
+          <TargetFilename condition="contains any">\Temp\;\Users\Public\;\Downloads\</TargetFilename>
+          <TargetFilename condition="end with">.zip</TargetFilename>
+        </Rule>
+        <Rule name="Export_Staging_Csv" groupRelation="and">
+          <TargetFilename condition="contains any">\Temp\;\Users\Public\</TargetFilename>
+          <TargetFilename condition="end with">.csv</TargetFilename>
+        </Rule>
+      </FileCreate>
+    </RuleGroup>
+
+    <!-- Event ID 22: DnsQuery — Exact kernel PID -> domain for scripts, LOLBins & cloud exfil -->
+    <RuleGroup name="Tracebox_DnsQuery_Include" groupRelation="or">
+      <DnsQuery onmatch="include">
+        <Image condition="end with">\powershell.exe</Image>
+        <Image condition="end with">\pwsh.exe</Image>
+        <Image condition="end with">\python.exe</Image>
+        <Image condition="end with">\curl.exe</Image>
+        <Image condition="end with">\rclone.exe</Image>
+        <Image condition="end with">\mshta.exe</Image>
+        <Image condition="end with">\wscript.exe</Image>
+        <Image condition="end with">\certutil.exe</Image>
+        <QueryName condition="contains any">mega.nz;transfer.sh;dropboxapi.com;wetransfer.com;pastebin.com;ngrok.io;trycloudflare.com</QueryName>
+      </DnsQuery>
+    </RuleGroup>
+
+    <RuleGroup name="Tracebox_DnsQuery_Exclude" groupRelation="or">
+      <DnsQuery onmatch="exclude">
+        <QueryName condition="end with">.local</QueryName>
+        <QueryName condition="is">localhost</QueryName>
+      </DnsQuery>
+    </RuleGroup>
+  </EventFiltering>
+</Sysmon>
