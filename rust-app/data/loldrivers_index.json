@@ -1,0 +1,156 @@
+[
+  {
+    "id": "rtcore64",
+    "filename": "rtcore64.sys",
+    "original_filename": "RTCore64.sys",
+    "sha256": "01aa278b07b58dc46c84bd0b1b5c8e9ee4e62ea0bf7a695862444af32e87f1fd",
+    "vendor": "Micro-Star International",
+    "cve": "CVE-2019-16098",
+    "loads_despite_hvci": false,
+    "severity": "CRITICAL",
+    "capability": "Arbitrary kernel physical memory read/write & MSR access"
+  },
+  {
+    "id": "dbutil_2_3",
+    "filename": "dbutil_2_3.sys",
+    "original_filename": "DBUtil_2_3.sys",
+    "sha256": "0296e2ce999e67c76352613a718e11516fe1b0efc3ffdb8918fc999dd76a73a5",
+    "vendor": "Dell Inc.",
+    "cve": "CVE-2021-21551",
+    "loads_despite_hvci": false,
+    "severity": "CRITICAL",
+    "capability": "Insufficient access control arbitrary kernel R/W"
+  },
+  {
+    "id": "iqvw64e",
+    "filename": "iqvw64e.sys",
+    "original_filename": "iqvw64e.sys",
+    "sha256": "4429f32db1cc70567919d7d47b844a91cf1329a6cd116f582305f3b7b60cd60b",
+    "vendor": "Intel Corporation",
+    "cve": "CVE-2015-2291",
+    "loads_despite_hvci": false,
+    "severity": "CRITICAL",
+    "capability": "Kernel physical memory & I/O mapping"
+  },
+  {
+    "id": "asio2",
+    "filename": "asio2.sys",
+    "original_filename": "AsIO2.sys",
+    "sha256": "6f55c148bb27c14408cf0f16f344abcd63539174ac855e510a42d78cfaec451c",
+    "vendor": "ASUSTeK Computer Inc.",
+    "cve": "CVE-2023-41444",
+    "loads_despite_hvci": false,
+    "severity": "CRITICAL",
+    "capability": "Arbitrary physical memory & MSR R/W"
+  },
+  {
+    "id": "asio3",
+    "filename": "asio3.sys",
+    "original_filename": "AsIO3.sys",
+    "sha256": "be8295b1309f9b2c1a40b3aa3c44ebfd742e57795c0635d0c41e18c342437b63",
+    "vendor": "ASUSTeK Computer Inc.",
+    "cve": "CVE-2024-39604",
+    "loads_despite_hvci": false,
+    "severity": "CRITICAL",
+    "capability": "Kernel physical memory mapping"
+  },
+  {
+    "id": "gdrv",
+    "filename": "gdrv.sys",
+    "original_filename": "gdrv.sys",
+    "sha256": "133e542842656197c5d22429bd56d57aa33c9522897fdf29853a6d321033c743",
+    "vendor": "GIGA-BYTE TECHNOLOGY CO., LTD.",
+    "cve": "CVE-2018-19320",
+    "loads_despite_hvci": false,
+    "severity": "CRITICAL",
+    "capability": "Ring0 memcpy / physical memory / MSR R/W"
+  },
+  {
+    "id": "procexp152",
+    "filename": "procexp152.sys",
+    "original_filename": "procexp152.sys",
+    "sha256": "59b09bd69923c0b3de3239e73205b1846a5f69043546d471b259887bb141d879",
+    "vendor": "Sysinternals",
+    "cve": "BYOVD-ProcessKill",
+    "loads_despite_hvci": true,
+    "severity": "CRITICAL",
+    "capability": "OpenProcess/TerminateProcess PPL/EDR killer"
+  },
+  {
+    "id": "winring0x64",
+    "filename": "winring0x64.sys",
+    "original_filename": "WinRing0x64.sys",
+    "sha256": "11bd2c9f9e2397c9a16e0990e4ed2cf0679498fe0fd418a3dfdac60b5c160ee5",
+    "vendor": "OpenLibSys.org",
+    "cve": "CVE-2020-14979",
+    "loads_despite_hvci": false,
+    "severity": "HIGH",
+    "capability": "Physical memory, I/O port & MSR R/W"
+  },
+  {
+    "id": "kprocesshacker_v2",
+    "filename": "kprocesshacker.sys",
+    "original_filename": "kprocesshacker.sys",
+    "sha256": "c725919e6357126d512c638f993cf572112f323da359645e4088f789eb4c7b8c",
+    "vendor": "Process Hacker",
+    "cve": "BYOVD-KernelHandle",
+    "loads_despite_hvci": true,
+    "severity": "HIGH",
+    "capability": "Arbitrary handle duplication & process termination"
+  },
+  {
+    "id": "kprocesshacker_v3",
+    "filename": "kprocesshacker.sys",
+    "original_filename": "kprocesshacker.sys",
+    "sha256": "70211a3f90376bbc61f49c22a63075d1d4ddd53f0aefa976216c46e6ba39a9f4",
+    "vendor": "System Informer",
+    "cve": "BYOVD-KernelHandle",
+    "loads_despite_hvci": true,
+    "severity": "HIGH",
+    "capability": "Arbitrary handle duplication & kernel memory access"
+  },
+  {
+    "id": "zam64",
+    "filename": "zam64.sys",
+    "original_filename": "zam64.sys",
+    "sha256": "543991ca8d1c65113dff039b85ae3f9a87f503daec30f46929fd454bc57e5a91",
+    "vendor": "Zemana Ltd.",
+    "cve": "BYOVD-Terminator",
+    "loads_despite_hvci": true,
+    "severity": "CRITICAL",
+    "capability": "EDR/AV process termination via IOCTL"
+  },
+  {
+    "id": "truesight",
+    "filename": "truesight.sys",
+    "original_filename": "truesight.sys",
+    "sha256": "8d823b80d17f18b16a3f9fa39df778470323f5f87464bc48a4f6722b7aa0d8fb",
+    "vendor": "Adlice Software",
+    "cve": "BYOVD-EDR-Killer",
+    "loads_despite_hvci": true,
+    "severity": "CRITICAL",
+    "capability": "Process termination and handle manipulation"
+  },
+  {
+    "id": "ene_io64",
+    "filename": "eneio64.sys",
+    "original_filename": "eneio64.sys",
+    "sha256": "6c0a2682506d07795218a919023309d38a62091c513e5d7a37bf151b321b5b9f",
+    "vendor": "ENE Technology Inc.",
+    "cve": "CVE-2020-12446",
+    "loads_despite_hvci": false,
+    "severity": "CRITICAL",
+    "capability": "Physical memory & MSR read/write"
+  },
+  {
+    "id": "phymemx64",
+    "filename": "phymemx64.sys",
+    "original_filename": "phymemx64.sys",
+    "sha256": "9c2e8a77e1d494fc5c4f8f5070fa8e61e9998c92fc9fa8d38e73ab0b31aa65bc",
+    "vendor": "Mimo",
+    "cve": "BYOVD-PhyMem",
+    "loads_despite_hvci": false,
+    "severity": "CRITICAL",
+    "capability": "Physical memory mapping"
+  }
+]

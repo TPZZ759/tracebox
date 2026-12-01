@@ -24,18 +24,28 @@ import { ThreatHuntTab } from './components/ThreatHuntTab'
 import { TopTelemetryBar } from './components/TopTelemetryBar'
 import type {
   ActiveTab,
+  AiStatusResponse,
   AlertingConfig,
   AlertingConfigUpdate,
   AlertTestResult,
   AllowlistConfig,
   AllowlistMutationRequest,
+  AntiEvasionOverview,
+  AtomicBenchReport,
   AuditEntry,
   AuditVerifyResult,
+  BacktestReport,
+  BacktestRequest,
+  ByovdStatusResponse,
   CredentialVaultConfigUpdate,
   CredentialVaultStatus,
   DeceptionStatus,
   DesktopStatus,
+  EdrTelemetryScorecard,
+  EnforceWdacResponse,
+  EtwSpineStatus,
   FirewallRuleResult,
+  ForensicExportMeta,
   FrontierStatus,
   HostInfo,
   KernelPosture,
@@ -55,18 +65,26 @@ import type {
   PersistenceResponse,
   PolicyCompileResult,
   ProbeResult,
+  ProcessIntegrityVerdict,
+  Profile99Status,
   ProvenanceGraphResponse,
   RealDossier,
   RuntimePolicy,
   SecuritySaclEvent,
+  SensorStatusSnapshot,
   SigmaStatus,
+  SplitProxyStatus,
+  SplitProxyUpdateRequest,
   SubjectType,
+  SurveillanceStatus,
   SysmonEvent,
   ThreatHuntSubView,
   TimeseriesPoint,
   TopologyGraph,
+  WfpStatusSnapshot,
   WindowsEventLog,
   WireDpiSnapshot,
+  WireStatusV2,
   WsEnvelope,
   YaraXScanResult,
   YaraXStatus,
@@ -247,6 +265,34 @@ export function App() {
   const [wireDpi, setWireDpi] = useState<WireDpiSnapshot | null>(null)
   const [loadingWireDpi, setLoadingWireDpi] = useState(false)
   const [focusWireDpiTick, setFocusWireDpiTick] = useState(0)
+
+  // v2.0 Wave 1–4 State
+  const [wfpStatus, setWfpStatus] = useState<WfpStatusSnapshot | null>(null)
+  const [etwStatus, setEtwStatus] = useState<EtwSpineStatus | null>(null)
+  const [processIntegrity, setProcessIntegrity] = useState<ProcessIntegrityVerdict[]>([])
+  const [loadingIntegrity, setLoadingIntegrity] = useState(false)
+  const [profile99, setProfile99] = useState<Profile99Status | null>(null)
+  const [armingProfile99, setArmingProfile99] = useState(false)
+  const [wireStatusV2, setWireStatusV2] = useState<WireStatusV2 | null>(null)
+  const [antiEvasion, setAntiEvasion] = useState<AntiEvasionOverview | null>(null)
+  const [byovdStatus, setByovdStatus] = useState<ByovdStatusResponse | null>(null)
+  const [enforcingWdac, setEnforcingWdac] = useState(false)
+  const [wdacResult, setWdacResult] = useState<EnforceWdacResponse | null>(null)
+  const [surveillanceStatus, setSurveillanceStatus] = useState<SurveillanceStatus | null>(null)
+  const [aiStatus, setAiStatus] = useState<AiStatusResponse | null>(null)
+  const [probingLlm, setProbingLlm] = useState(false)
+  const [backtestReport, setBacktestReport] = useState<BacktestReport | null>(null)
+  const [runningBacktest, setRunningBacktest] = useState(false)
+  const [splitProxy, setSplitProxy] = useState<SplitProxyStatus | null>(null)
+  const [updatingSplitProxy, setUpdatingSplitProxy] = useState(false)
+  const [splitProxyPac, setSplitProxyPac] = useState<string | null>(null)
+  const [sensorStatus, setSensorStatus] = useState<SensorStatusSnapshot | null>(null)
+  const [atomicBench, setAtomicBench] = useState<AtomicBenchReport | null>(null)
+  const [runningBench, setRunningBench] = useState(false)
+  const [forensicsMeta, setForensicsMeta] = useState<ForensicExportMeta | null>(null)
+  const [exportingForensics, setExportingForensics] = useState(false)
+  const [edrTelemetry, setEdrTelemetry] = useState<EdrTelemetryScorecard | null>(null)
+  const [loadingEdrTelemetry, setLoadingEdrTelemetry] = useState(false)
 
   const [wsStatus, setWsStatus] = useState<'connected' | 'connecting' | 'disconnected'>('connecting')
   const [engineOffline, setEngineOffline] = useState(false)
@@ -548,6 +594,124 @@ export function App() {
     }
   }, [])
 
+  // v2.0 Wave 1–4 Loaders
+  const refreshWfpStatus = useCallback(async () => {
+    try {
+      const st = await traceboxApi.getWfpStatus()
+      setWfpStatus(st)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const refreshEtwStatus = useCallback(async () => {
+    try {
+      const st = await traceboxApi.getEtwStatus()
+      setEtwStatus(st)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const refreshProcessIntegrity = useCallback(async () => {
+    setLoadingIntegrity(true)
+    try {
+      const list = await traceboxApi.getProcessIntegrity()
+      setProcessIntegrity(list)
+    } catch {
+      // ignore
+    } finally {
+      setLoadingIntegrity(false)
+    }
+  }, [])
+
+  const refreshProfile99 = useCallback(async () => {
+    try {
+      const st = await traceboxApi.getProfile99Status()
+      setProfile99(st)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const refreshWireStatusV2 = useCallback(async () => {
+    try {
+      const st = await traceboxApi.getWireStatusV2()
+      setWireStatusV2(st)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const refreshAntiEvasion = useCallback(async () => {
+    try {
+      const ov = await traceboxApi.getAntiEvasionOverview()
+      setAntiEvasion(ov)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const refreshByovdStatus = useCallback(async () => {
+    try {
+      const st = await traceboxApi.getByovdStatus()
+      setByovdStatus(st)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const refreshSurveillanceStatus = useCallback(async () => {
+    try {
+      const st = await traceboxApi.getSurveillanceStatus()
+      setSurveillanceStatus(st)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const refreshAiStatus = useCallback(async (probeLlm = false) => {
+    if (probeLlm) setProbingLlm(true)
+    try {
+      const st = await traceboxApi.getAiStatus(probeLlm)
+      setAiStatus(st)
+    } catch {
+      // ignore
+    } finally {
+      if (probeLlm) setProbingLlm(false)
+    }
+  }, [])
+
+  const refreshSplitProxy = useCallback(async () => {
+    try {
+      const st = await mullvadApi.getSplitProxy()
+      setSplitProxy(st)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const refreshSensorStatus = useCallback(async () => {
+    try {
+      const st = await traceboxApi.getSensorStatus()
+      setSensorStatus(st)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const refreshEdrTelemetry = useCallback(async () => {
+    setLoadingEdrTelemetry(true)
+    try {
+      const st = await traceboxApi.getEdrTelemetryMatrix()
+      setEdrTelemetry(st)
+    } catch {
+      // ignore
+    } finally {
+      setLoadingEdrTelemetry(false)
+    }
+  }, [])
+
   // Initial Data Load
   useEffect(() => {
     void Promise.allSettled([
@@ -568,6 +732,11 @@ export function App() {
       refreshCredentialGuard(),
       refreshAllowlist(),
       refreshWireDpi(true),
+      refreshWfpStatus(),
+      refreshEtwStatus(),
+      refreshSensorStatus(),
+      refreshByovdStatus(),
+      refreshSurveillanceStatus(),
     ])
   }, [
     refreshOverview,
@@ -587,6 +756,11 @@ export function App() {
     refreshCredentialGuard,
     refreshAllowlist,
     refreshWireDpi,
+    refreshWfpStatus,
+    refreshEtwStatus,
+    refreshSensorStatus,
+    refreshByovdStatus,
+    refreshSurveillanceStatus,
   ])
 
   // Poll Mullvad VPN status every 5s
@@ -634,15 +808,23 @@ export function App() {
   useEffect(() => {
     if (activeTab === 'edr') {
       void refreshProcesses()
-      const t = window.setInterval(() => void refreshProcesses(), 4000)
+      void refreshProcessIntegrity()
+      const t = window.setInterval(() => {
+        void refreshProcesses()
+        void refreshProcessIntegrity()
+      }, 4000)
       return () => window.clearInterval(t)
     }
     if (activeTab === 'network') {
       void refreshNetwork()
       void refreshWireDpi(false)
+      void refreshWfpStatus()
+      void refreshWireStatusV2()
       const t = window.setInterval(() => {
         void refreshNetwork()
         void refreshWireDpi(true)
+        void refreshWfpStatus()
+        void refreshWireStatusV2()
       }, 6000)
       return () => window.clearInterval(t)
     }
@@ -653,33 +835,46 @@ export function App() {
       void refreshEventLogs()
       void refreshSysmon()
       void refreshSacl()
+      void refreshProfile99()
+      void refreshEtwStatus()
+      void refreshSurveillanceStatus()
       const t = window.setInterval(() => {
         void refreshDeception()
         void refreshCredentialGuard()
         void refreshAllowlist()
         void refreshSysmon()
         void refreshSacl()
+        void refreshProfile99()
+        void refreshEtwStatus()
+        void refreshSurveillanceStatus()
       }, 6000)
       return () => window.clearInterval(t)
     }
     if (activeTab === 'hunt') {
       void refreshProvenance()
       void refreshMemory()
+      void refreshAntiEvasion()
       void refreshYaraX()
       void refreshSigma()
+      void refreshSensorStatus()
       void refreshPersistence()
+      void refreshByovdStatus()
       if (processes.length === 0) void refreshProcesses()
       const t = window.setInterval(() => {
         void refreshProvenance()
         void refreshMemory()
+        void refreshAntiEvasion()
         void refreshYaraX()
         void refreshSigma()
+        void refreshSensorStatus()
+        void refreshByovdStatus()
       }, 12000)
       return () => window.clearInterval(t)
     }
     if (activeTab === 'mullvad') {
       void refreshMullvadStatus(false)
       void refreshDesktopStatus()
+      void refreshSplitProxy()
       if (!mullvadRelays) {
         void refreshMullvadRelays(false)
       }
@@ -688,6 +883,8 @@ export function App() {
     if (activeTab === 'aisoc') {
       void refreshPolicies()
       void refreshAlertingConfig()
+      void refreshAiStatus(false)
+      void refreshEdrTelemetry()
       if (processes.length === 0) void refreshProcesses()
     }
     if (activeTab === 'command') {
@@ -701,22 +898,34 @@ export function App() {
     processes.length,
     mullvadRelays,
     refreshProcesses,
+    refreshProcessIntegrity,
     refreshNetwork,
+    refreshWfpStatus,
+    refreshWireStatusV2,
     refreshDeception,
     refreshEventLogs,
     refreshSysmon,
     refreshSacl,
+    refreshProfile99,
+    refreshEtwStatus,
+    refreshSurveillanceStatus,
     refreshPolicies,
     refreshAlertingConfig,
+    refreshAiStatus,
+    refreshEdrTelemetry,
     refreshTopology,
     refreshProvenance,
     refreshMemory,
+    refreshAntiEvasion,
     refreshYaraX,
     refreshSigma,
+    refreshSensorStatus,
     refreshPersistence,
+    refreshByovdStatus,
     refreshMullvadStatus,
     refreshMullvadRelays,
     refreshDesktopStatus,
+    refreshSplitProxy,
     refreshCredentialGuard,
     refreshAllowlist,
     refreshWireDpi,
@@ -817,6 +1026,11 @@ export function App() {
           } else if (envelope.type === 'policy_updated') {
             void refreshPolicies()
             void handleVerifyAudit()
+          } else if (envelope.type === 'wfp_drop') {
+            void refreshWfpStatus()
+          } else if (envelope.type === 'credential_vault_alert') {
+            void refreshCredentialGuard()
+            void refreshProfile99()
           }
         } catch {
           // ignore malformed frames
@@ -1002,7 +1216,7 @@ export function App() {
       pushToast(
         'critical',
         'Canary Probe Failed',
-        err instanceof Error ? err.message : 'Unable to reach Live Runtime Engine (8787)',
+        err instanceof Error ? err.message : 'Unable to reach Live Runtime Engine (:5178)',
       )
     } finally {
       setRunningProbe(null)
@@ -1038,7 +1252,7 @@ export function App() {
       pushToast(
         'critical',
         'OS Auto-Kill Probe Failed',
-        err instanceof Error ? err.message : 'Unable to reach Live Runtime Engine (8787)',
+        err instanceof Error ? err.message : 'Unable to reach Live Runtime Engine (:5178)',
       )
     } finally {
       setRunningProbe(null)
@@ -1672,7 +1886,7 @@ export function App() {
       setDesktopStatus(updated)
       pushToast(
         'warn',
-        'Supervised Sensor Engine (:8787) Restarted',
+        'In-Process v2.0 Sensor Engine (:5178) Refreshed',
         `Managed Rust supervisor relaunched worker (restarts: ${updated.engine_supervisor.restarts}).`,
       )
       setTimeout(() => {
@@ -1871,6 +2085,192 @@ export function App() {
     [pushToast, refreshDetections, handleVerifyAudit],
   )
 
+  const handleArmProfile99 = useCallback(async () => {
+    setArmingProfile99(true)
+    try {
+      const st = await traceboxApi.armProfile99()
+      setProfile99(st)
+      pushToast(
+        'nominal',
+        'Profile 99 Honey Browser Armed',
+        `Synthetic decoy vault armed (${st.files.length} decoy artifact(s)).`,
+      )
+      void refreshCredentialGuard()
+      void handleVerifyAudit()
+    } catch (err) {
+      pushToast(
+        'critical',
+        'Profile 99 Arm Failed',
+        err instanceof Error ? err.message : 'Unable to arm Profile 99 honey vault',
+      )
+    } finally {
+      setArmingProfile99(false)
+    }
+  }, [pushToast, refreshCredentialGuard, handleVerifyAudit])
+
+  const handleEnforceWdac = useCallback(
+    async (dryRun: boolean) => {
+      setEnforcingWdac(true)
+      try {
+        const res = await traceboxApi.enforceWdac({
+          confirm: !dryRun,
+          dry_run: dryRun,
+        })
+        setWdacResult(res)
+        pushToast(
+          res.enforced ? 'nominal' : 'neutral',
+          dryRun ? 'WDAC Policy Dry-Run Ready' : 'WDAC Enforcement Updated',
+          res.message || res.wdac_posture_status,
+        )
+        void refreshByovdStatus()
+      } catch (err) {
+        pushToast(
+          'critical',
+          'WDAC Action Failed',
+          err instanceof Error ? err.message : 'Unable to evaluate WDAC posture',
+        )
+      } finally {
+        setEnforcingWdac(false)
+      }
+    },
+    [pushToast, refreshByovdStatus],
+  )
+
+  const handleRunSigmergeBacktest = useCallback(
+    async (req: BacktestRequest) => {
+      setRunningBacktest(true)
+      try {
+        const report = await traceboxApi.runSigmergeBacktest(req)
+        setBacktestReport(report)
+        pushToast(
+          report.zero_fp ? 'nominal' : 'warn',
+          report.armed ? 'SIGMERGE Rule Armed (Zero-FP)' : 'SIGMERGE Backtest Complete',
+          `${report.tested_events} archived events tested · ${report.fp_count} false positives · ${report.elapsed_ms.toFixed(1)} ms`,
+        )
+        void refreshAiStatus(false)
+        void refreshSigma()
+      } catch (err) {
+        pushToast(
+          'critical',
+          'SIGMERGE Backtest Failed',
+          err instanceof Error ? err.message : 'Unable to backtest candidate rule',
+        )
+      } finally {
+        setRunningBacktest(false)
+      }
+    },
+    [pushToast, refreshAiStatus, refreshSigma],
+  )
+
+  const handleUpdateSplitProxy = useCallback(
+    async (req: SplitProxyUpdateRequest) => {
+      setUpdatingSplitProxy(true)
+      try {
+        const st = await mullvadApi.updateSplitProxy(req)
+        setSplitProxy(st)
+        pushToast(
+          'nominal',
+          st.enabled ? 'Split-Proxy Armed' : 'Split-Proxy Updated',
+          `${st.domains.length} domain(s) · SOCKS5 ${st.socks5_addr}`,
+        )
+      } catch (err) {
+        pushToast(
+          'critical',
+          'Split-Proxy Update Failed',
+          err instanceof Error ? err.message : 'Unable to update Split-Proxy configuration',
+        )
+      } finally {
+        setUpdatingSplitProxy(false)
+      }
+    },
+    [pushToast],
+  )
+
+  const handleLoadSplitProxyPac = useCallback(async () => {
+    try {
+      const pac = await mullvadApi.getSplitProxyPac()
+      setSplitProxyPac(pac)
+      pushToast('neutral', 'PAC Script Loaded', 'Split-proxy proxy.pac retrieved from Rust engine.')
+    } catch (err) {
+      pushToast(
+        'critical',
+        'PAC Fetch Failed',
+        err instanceof Error ? err.message : 'Unable to fetch proxy.pac',
+      )
+    }
+  }, [pushToast])
+
+  const handleRunAtomicBench = useCallback(async () => {
+    setRunningBench(true)
+    try {
+      const rep = await traceboxApi.runAtomicBench()
+      setAtomicBench(rep)
+      pushToast(
+        rep.passed ? 'nominal' : 'warn',
+        'Atomic MITRE Benchmark Complete',
+        `${rep.detected_count}/${rep.total_techniques} detected (${rep.detection_pct.toFixed(1)}%) · avg MTTD ${rep.avg_mttd_ms.toFixed(2)} ms · ${rep.false_positives} FP`,
+      )
+      void refreshSensorStatus()
+    } catch (err) {
+      pushToast(
+        'critical',
+        'Atomic Benchmark Failed',
+        err instanceof Error ? err.message : 'Unable to execute sandboxed benchmark',
+      )
+    } finally {
+      setRunningBench(false)
+    }
+  }, [pushToast, refreshSensorStatus])
+
+  const handleExportForensicsMeta = useCallback(async () => {
+    setExportingForensics(true)
+    try {
+      const meta = await traceboxApi.getForensicsExportMeta()
+      setForensicsMeta(meta)
+      pushToast(
+        'nominal',
+        'Forensics Manifest Verified',
+        `${meta.entry_count} R5-sanitized entries · SHA-256 ${meta.manifest_sha256.slice(0, 12)}...`,
+      )
+    } catch (err) {
+      pushToast(
+        'critical',
+        'Forensics Metadata Failed',
+        err instanceof Error ? err.message : 'Unable to prepare forensic manifest',
+      )
+    } finally {
+      setExportingForensics(false)
+    }
+  }, [pushToast])
+
+  const handleDownloadForensicsZip = useCallback(async () => {
+    setExportingForensics(true)
+    try {
+      const [meta, zipRes] = await Promise.all([
+        traceboxApi.getForensicsExportMeta(),
+        traceboxApi.downloadForensicsZip(),
+      ])
+      setForensicsMeta(meta)
+      const url = URL.createObjectURL(zipRes.blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = zipRes.filename
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      pushToast('nominal', 'Signed Forensics ZIP Exported', zipRes.filename)
+    } catch (err) {
+      pushToast(
+        'critical',
+        'Forensics Export Failed',
+        err instanceof Error ? err.message : 'Unable to download forensic archive',
+      )
+    } finally {
+      setExportingForensics(false)
+    }
+  }, [pushToast])
+
   const netpulseBaselineKbps = useMemo(() => {
     const hist = networkData?.analytics.throughput_history ?? []
     if (hist.length === 0) return null
@@ -1907,6 +2307,11 @@ export function App() {
         desktopStatus={desktopStatus}
         credentialGuard={credentialGuard}
         wireDpi={wireDpi}
+        wfpStatus={wfpStatus}
+        etwStatus={etwStatus}
+        sensorStatus={sensorStatus}
+        byovdStatus={byovdStatus}
+        surveillanceStatus={surveillanceStatus}
         wsStatus={wsStatus}
         armedPolicyCount={armedPolicyCount}
         auditResult={auditResult}
@@ -1918,7 +2323,7 @@ export function App() {
       {/* Engine Offline Notice */}
       {engineOffline && (
         <div className="border-b border-[#3D311E] bg-[#1A1610] px-4 py-2 text-center font-mono text-[11px] text-[#D4A24C]">
-          Connecting to tracebox v1.0 Pure-Rust Engine at 127.0.0.1:5178 — start engine to stream real Windows, Sysmon, Credential Guard, Wire DPI, YARA-X, Sigma &amp; Provenance telemetry.
+          Connecting to tracebox v2.0 Pure-Rust Engine at 127.0.0.1:5178 — start engine to stream real Windows, Sysmon, Credential Guard, Wire DPI, YARA-X, Sigma &amp; Provenance telemetry.
         </div>
       )}
 
@@ -1959,7 +2364,10 @@ export function App() {
             total={processTotal}
             loading={loadingProcesses}
             busyPid={busyPid}
+            processIntegrity={processIntegrity}
+            loadingIntegrity={loadingIntegrity}
             onRefresh={refreshProcesses}
+            onRefreshIntegrity={refreshProcessIntegrity}
             onSuspendPid={handleSuspendPid}
             onResumePid={handleResumePid}
             onKillPid={handleKillPid}
@@ -1977,9 +2385,13 @@ export function App() {
             loadingWireDpi={loadingWireDpi}
             focusWireDpiTick={focusWireDpiTick}
             firewallResult={firewallResult}
+            wfpStatus={wfpStatus}
+            wireStatusV2={wireStatusV2}
             onClearFirewallResult={() => setFirewallResult(null)}
             onRefresh={refreshNetwork}
             onRefreshWireDpi={() => refreshWireDpi(false)}
+            onRefreshWfp={refreshWfpStatus}
+            onRefreshWireV2={refreshWireStatusV2}
             onFirewallBlockIp={handleFirewallBlockIp}
             onInvestigate={(t, id, ctx) => void handleInvestigate(t, id, ctx, true)}
           />
@@ -2006,6 +2418,13 @@ export function App() {
             mutatingAllowlist={mutatingAllowlist}
             togglingToast={togglingToast}
             testingToast={testingToast}
+            profile99={profile99}
+            armingProfile99={armingProfile99}
+            etwStatus={etwStatus}
+            surveillanceStatus={surveillanceStatus}
+            onRefreshProfile99={refreshProfile99}
+            onArmProfile99={handleArmProfile99}
+            onRefreshSurveillance={refreshSurveillanceStatus}
             onRefreshCredentialGuard={refreshCredentialGuard}
             onUpdateCredentialGuard={handleUpdateCredentialGuard}
             onRefreshAllowlist={refreshAllowlist}
@@ -2048,6 +2467,15 @@ export function App() {
             loadingPersistence={loadingPersistence}
             rescanningPersistence={rescanningPersistence}
             lockingBaseline={lockingBaseline}
+            antiEvasion={antiEvasion}
+            byovdStatus={byovdStatus}
+            enforcingWdac={enforcingWdac}
+            wdacResult={wdacResult}
+            sensorStatus={sensorStatus}
+            onRefreshAntiEvasion={refreshAntiEvasion}
+            onRefreshByovd={refreshByovdStatus}
+            onEnforceWdac={handleEnforceWdac}
+            onRefreshSensor={refreshSensorStatus}
             onRefreshProvenance={refreshProvenance}
             onRefreshMemory={refreshMemory}
             onScanMemoryPid={handleScanMemoryPid}
@@ -2073,6 +2501,12 @@ export function App() {
             loadingRelays={loadingRelays}
             desktopStatus={desktopStatus}
             desktopBusyAction={desktopBusyAction}
+            splitProxy={splitProxy}
+            updatingSplitProxy={updatingSplitProxy}
+            splitProxyPac={splitProxyPac}
+            onRefreshSplitProxy={refreshSplitProxy}
+            onUpdateSplitProxy={handleUpdateSplitProxy}
+            onLoadSplitProxyPac={handleLoadSplitProxyPac}
             onRefreshStatus={() => refreshMullvadStatus(false)}
             onRefreshRelays={(force = true) => refreshMullvadRelays(force)}
             onConnect={handleMullvadConnect}
@@ -2106,6 +2540,22 @@ export function App() {
             savingAlerting={savingAlerting}
             testingAlerting={testingAlerting}
             lastAlertTest={lastAlertTest}
+            aiStatus={aiStatus}
+            probingLlm={probingLlm}
+            backtestReport={backtestReport}
+            runningBacktest={runningBacktest}
+            atomicBench={atomicBench}
+            runningBench={runningBench}
+            forensicsMeta={forensicsMeta}
+            exportingForensics={exportingForensics}
+            edrTelemetry={edrTelemetry}
+            loadingEdrTelemetry={loadingEdrTelemetry}
+            onRefreshAiStatus={(probe = false) => void refreshAiStatus(probe)}
+            onRunSigmergeBacktest={(req) => void handleRunSigmergeBacktest(req)}
+            onRunAtomicBench={() => void handleRunAtomicBench()}
+            onExportForensicsMeta={() => void handleExportForensicsMeta()}
+            onDownloadForensicsZip={() => void handleDownloadForensicsZip()}
+            onRefreshEdrTelemetry={() => void refreshEdrTelemetry()}
             onInvestigate={(t, id, ctx, drawer = false) =>
               void handleInvestigate(t, id, ctx, drawer)
             }
@@ -2121,7 +2571,7 @@ export function App() {
       <footer className="border-t border-[#1D2027] bg-[#0B0C0F] px-4 py-2 font-mono text-[10px] text-zinc-500 lg:px-6">
         <div className="mx-auto flex max-w-[1780px] flex-wrap items-center justify-between gap-2">
           <span>
-            TRACEBOX v1.0 · 100% PURE RUST · {host.hostname} ({host.local_ip})
+            TRACEBOX v2.0 · 100% PURE RUST · {host.hostname} ({host.local_ip})
           </span>
           <span>
             HOST {desktopStatus?.runtime === 'pure-rust' || desktopStatus?.runtime === 'pure-rust' || desktopStatus?.runtime === 'rust-native' ? 'PURE RUST' : 'WEB DEV'} · IN-PROCESS AXUM 127.0.0.1:5178 · WIRE DPI {wireDpi?.capture_mode === 'RawPacketActive' ? 'RAW JA4' : 'FALLBACK'} · MULLVAD {mullvadStatus?.connected ? (mullvadStatus.hostname || 'CONNECTED').toUpperCase() : 'OFF'} · SHA-256 LEDGER

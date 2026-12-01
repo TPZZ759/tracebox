@@ -32,6 +32,9 @@ import {
   XCircle,
 } from 'lucide-react'
 import type {
+  AntiEvasionOverview,
+  ByovdStatusResponse,
+  EnforceWdacResponse,
   LiveProcess,
   MemoryOverview,
   MemoryRegionFinding,
@@ -41,6 +44,7 @@ import type {
   ProvenanceGraphResponse,
   ProvenanceNode,
   ProvenanceTaintedChain,
+  SensorStatusSnapshot,
   SigmaStatus,
   SubjectType,
   ThreatHuntSubView,
@@ -94,6 +98,15 @@ interface ThreatHuntTabProps {
   onRefreshPersistence: () => Promise<void>
   onRescanPersistence: () => Promise<void>
   onLockBaseline: () => Promise<void>
+  antiEvasion?: AntiEvasionOverview | null
+  byovdStatus?: ByovdStatusResponse | null
+  enforcingWdac?: boolean
+  wdacResult?: EnforceWdacResponse | null
+  sensorStatus?: SensorStatusSnapshot | null
+  onRefreshAntiEvasion?: () => Promise<void>
+  onRefreshByovd?: () => Promise<void>
+  onEnforceWdac?: (dryRun: boolean) => Promise<void>
+  onRefreshSensor?: () => Promise<void>
   onInvestigate: (
     subjectType: SubjectType,
     subjectId: string,
@@ -249,6 +262,15 @@ export function ThreatHuntTab(props: ThreatHuntTabProps) {
     onRefreshPersistence,
     onRescanPersistence,
     onLockBaseline,
+    antiEvasion,
+    byovdStatus,
+    enforcingWdac,
+    wdacResult,
+    sensorStatus,
+    onRefreshAntiEvasion,
+    onRefreshByovd,
+    onEnforceWdac,
+    onRefreshSensor,
     onInvestigate,
   } = props
 
@@ -366,6 +388,8 @@ export function ThreatHuntTab(props: ThreatHuntTabProps) {
           loadingYaraX={loadingYaraX}
           runningYaraX={runningYaraX}
           lastYaraXScan={lastYaraXScan}
+          antiEvasion={antiEvasion}
+          onRefreshAntiEvasion={onRefreshAntiEvasion}
           onRefreshMemory={onRefreshMemory}
           onScanMemoryPid={onScanMemoryPid}
           onRefreshYaraX={onRefreshYaraX}
@@ -380,6 +404,8 @@ export function ThreatHuntTab(props: ThreatHuntTabProps) {
           loading={loadingSigma}
           togglingRuleId={togglingSigmaId}
           addingRule={addingSigma}
+          sensorStatus={sensorStatus}
+          onRefreshSensor={onRefreshSensor}
           onRefresh={onRefreshSigma}
           onToggleRule={onToggleSigmaRule}
           onAddRule={onAddSigmaRule}
@@ -393,6 +419,11 @@ export function ThreatHuntTab(props: ThreatHuntTabProps) {
           loading={loadingPersistence}
           rescanning={rescanningPersistence}
           lockingBaseline={lockingBaseline}
+          byovdStatus={byovdStatus}
+          enforcingWdac={enforcingWdac}
+          wdacResult={wdacResult}
+          onRefreshByovd={onRefreshByovd}
+          onEnforceWdac={onEnforceWdac}
           onRefresh={onRefreshPersistence}
           onRescan={onRescanPersistence}
           onLockBaseline={onLockBaseline}
@@ -698,6 +729,20 @@ function ProvenanceSubView({
             dot={stats.multi_hop_chains > 0 ? 'critical' : 'nominal'}
           />
         </div>
+        {(graph?.graph_memory_bytes != null ||
+          graph?.folded_motif_count != null ||
+          graph?.wl_baseline_size != null) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E222A] bg-[#0B0D10] px-4 py-1.5 font-mono text-[9.5px] text-zinc-400">
+            <span>
+              RETENTION WINDOW: {graph?.retention_window_hours ?? 24}h · MOTIF-FOLDED:{' '}
+              {graph?.folded_motif_count ?? 0} · WL BASELINE: {graph?.wl_baseline_size ?? 0}
+            </span>
+            <span className="tabular-nums">
+              GRAPH RAM: {((graph?.graph_memory_bytes ?? 0) / 1024).toFixed(1)} KB · ATTACK STORIES:{' '}
+              {graph?.attack_stories?.length ?? 0}
+            </span>
+          </div>
+        )}
       </section>
 
       {/* Temporal Provenance DAG SVG Canvas */}
@@ -760,7 +805,7 @@ function ProvenanceSubView({
               <span>
                 {loading
                   ? 'Building real-time causal provenance DAG from Sysmon, SACL & Process telemetry…'
-                  : 'Waiting for causal provenance events from /api/v3/provenance/graph…'}
+                  : 'Waiting for causal provenance events from /api/tracebox/v3/provenance/graph…'}
               </span>
             </div>
           ) : (
@@ -1279,6 +1324,50 @@ function ProvenanceSubView({
           </table>
         </div>
       </section>
+
+      {/* v2.0 Wave 3: ORTHRUS Attack Stories (Steiner Causal Reconstruction) */}
+      {(graph?.attack_stories?.length ?? 0) > 0 && (
+        <section className="obsidian-panel rounded-md overflow-hidden">
+          <div className="flex items-center justify-between border-b border-[#1E222A] bg-[#13161B] px-4 py-2">
+            <span className="text-[11px] font-semibold tracking-[0.12em] text-zinc-200 uppercase">
+              ORTHRUS Attack Stories · Steiner Tree Causal Reconstruction ({graph?.attack_stories?.length ?? 0})
+            </span>
+          </div>
+          <div className="divide-y divide-[#1B1F27] p-3 space-y-2 font-mono text-[10px]">
+            {(graph?.attack_stories ?? []).map((story) => (
+              <div
+                key={story.story_id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#1E222A] bg-[#0B0D10] p-2.5"
+              >
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className={`rounded border px-1.5 py-0.2 text-[9px] font-semibold ${severityBadgeClass(story.severity)}`}>
+                      {story.severity}
+                    </span>
+                    <span className="font-semibold text-zinc-100">{story.title}</span>
+                    <span className="text-zinc-500">
+                      QoA {story.qoa_score.toFixed(2)} · {story.hop_count} hops · {story.extraction_ms.toFixed(1)} ms
+                    </span>
+                  </div>
+                  <div className="text-zinc-400">{story.summary}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onInvestigate('detection', story.story_id, {
+                      ...story,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded bg-zinc-100 px-2 py-1 text-[9.5px] font-semibold text-zinc-950 hover:bg-white cursor-pointer"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  <span>AI INVESTIGATE</span>
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   )
 }
@@ -1297,6 +1386,8 @@ function MemoryAndYaraSubView({
   loadingYaraX,
   runningYaraX,
   lastYaraXScan,
+  antiEvasion,
+  onRefreshAntiEvasion,
   onRefreshMemory,
   onScanMemoryPid,
   onRefreshYaraX,
@@ -1312,6 +1403,8 @@ function MemoryAndYaraSubView({
   loadingYaraX: boolean
   runningYaraX: boolean
   lastYaraXScan: YaraXScanResult | null
+  antiEvasion?: AntiEvasionOverview | null
+  onRefreshAntiEvasion?: () => Promise<void>
   onRefreshMemory: () => Promise<void>
   onScanMemoryPid: (pid: number) => Promise<MemoryScanResult | null>
   onRefreshYaraX: () => Promise<void>
@@ -1330,7 +1423,7 @@ function MemoryAndYaraSubView({
   const [showLastMemRegions, setShowLastMemRegions] = useState(true)
 
   const [yaraTargetType, setYaraTargetType] = useState<'file' | 'directory' | 'pid'>('directory')
-  const [yaraTarget, setYaraTarget] = useState('C:\\Users\\V\\Documents\\Tracebox-Canary')
+  const [yaraTarget, setYaraTarget] = useState('%USERPROFILE%\\Documents\\Tracebox-Canary')
   const [showAllYaraRules, setShowAllYaraRules] = useState(true)
 
   const handleScanPidSubmit = async (e: React.FormEvent) => {
@@ -1414,6 +1507,62 @@ function MemoryAndYaraSubView({
             sub="READ-ONLY VM_READ"
             dot="neutral"
           />
+        </div>
+
+        {/* v2.0 Wave 2: Anti-Evasion Memory v2 Strip */}
+        <div className="border-b border-[#1E222A] bg-[#0B0D10] px-4 py-2 font-mono text-[9.5px] space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-semibold text-zinc-300 uppercase">ANTI-EVASION v2:</span>
+              <span className="rounded border border-[#272C35] bg-[#14171D] px-1.5 py-0.2 text-zinc-300 tabular-nums">
+                COW-STOMP {antiEvasion?.cow_stomping_hits ?? 0}
+              </span>
+              <span className="rounded border border-[#272C35] bg-[#14171D] px-1.5 py-0.2 text-zinc-300 tabular-nums">
+                HWBP {antiEvasion?.hwbp_hits ?? 0}
+              </span>
+              <span className="rounded border border-[#272C35] bg-[#14171D] px-1.5 py-0.2 text-zinc-300 tabular-nums">
+                VEH {antiEvasion?.veh_hook_hits ?? 0}
+              </span>
+              <span className="rounded border border-[#272C35] bg-[#14171D] px-1.5 py-0.2 text-zinc-300 tabular-nums">
+                SLEEP-BEACON {antiEvasion?.sleeping_beacon_hits ?? 0}
+              </span>
+              <span className="rounded border border-[#272C35] bg-[#14171D] px-1.5 py-0.2 text-zinc-300 tabular-nums">
+                POOLPARTY {antiEvasion?.poolparty_hits ?? 0}
+              </span>
+              <span className="rounded border border-[#272C35] bg-[#14171D] px-1.5 py-0.2 text-zinc-300 tabular-nums">
+                SPOOF-STACK {antiEvasion?.call_stack_spoof_hits ?? 0}
+              </span>
+              <span className="text-zinc-500 tabular-nums">
+                (PPL skipped: {antiEvasion?.ppl_skipped_count ?? 0})
+              </span>
+            </div>
+            {onRefreshAntiEvasion && (
+              <button
+                type="button"
+                onClick={() => void onRefreshAntiEvasion()}
+                className="rounded border border-[#2B303A] bg-[#181C23] px-2 py-0.5 text-[9px] text-zinc-300 hover:bg-[#222731] cursor-pointer"
+              >
+                SCAN ANTI-EVASION
+              </button>
+            )}
+          </div>
+          {antiEvasion && antiEvasion.findings.length > 0 && (
+            <div className="space-y-1">
+              {antiEvasion.findings.slice(0, 4).map((af) => (
+                <div
+                  key={af.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#442328] bg-[#181214] px-2 py-1 text-[9.5px]"
+                >
+                  <span className="font-semibold text-[#E06464]">
+                    [{af.detector.toUpperCase()}] {af.process_name} (PID {af.pid}) · {af.address}
+                  </span>
+                  <span className="text-zinc-400">
+                    {af.mitre} · {af.summary}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* On-Demand Scan PID Input */}
@@ -1665,7 +1814,7 @@ function MemoryAndYaraSubView({
                   type="button"
                   onClick={() => {
                     setYaraTargetType(mode)
-                    if (mode === 'directory') setYaraTarget('C:\\Users\\V\\Documents\\Tracebox-Canary')
+                    if (mode === 'directory') setYaraTarget('%USERPROFILE%\\Documents\\Tracebox-Canary')
                     else if (mode === 'file') setYaraTarget('C:\\Windows\\System32\\notepad.exe')
                     else setYaraTarget(processes[0] ? String(processes[0].pid) : '')
                   }}
@@ -1686,7 +1835,7 @@ function MemoryAndYaraSubView({
                 type="button"
                 disabled={runningYaraX}
                 onClick={() =>
-                  void quickYaraScan('directory', 'C:\\Users\\V\\Documents\\Tracebox-Canary')
+                  void quickYaraScan('directory', '%USERPROFILE%\\Documents\\Tracebox-Canary')
                 }
                 className="inline-flex items-center gap-1 rounded border border-[#272C35] bg-[#14171D] px-2 py-0.5 text-zinc-300 hover:border-[#3A404D] hover:text-zinc-100 disabled:opacity-45 cursor-pointer"
               >
@@ -1696,7 +1845,7 @@ function MemoryAndYaraSubView({
               <button
                 type="button"
                 disabled={runningYaraX}
-                onClick={() => void quickYaraScan('directory', 'C:\\Users\\V\\Downloads')}
+                onClick={() => void quickYaraScan('directory', '%USERPROFILE%\\Downloads')}
                 className="inline-flex items-center gap-1 rounded border border-[#272C35] bg-[#14171D] px-2 py-0.5 text-zinc-300 hover:border-[#3A404D] hover:text-zinc-100 disabled:opacity-45 cursor-pointer"
               >
                 <FolderSearch className="h-3 w-3 text-[#D4A24C]" />
@@ -1715,7 +1864,7 @@ function MemoryAndYaraSubView({
                   ? 'Enter live Windows PID…'
                   : yaraTargetType === 'file'
                     ? 'C:\\path\\to\\binary.exe'
-                    : 'C:\\Users\\V\\Downloads'
+                    : '%USERPROFILE%\\Downloads'
               }
               className="flex-1 min-w-[200px] rounded border border-[#272C35] bg-[#0A0B0D] px-3 py-1.5 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
             />
@@ -2057,17 +2206,27 @@ function HexRegionsTable({ regions }: { regions: MemoryRegionFinding[] }) {
               </td>
               <td className="whitespace-nowrap px-2 py-1.5 text-zinc-400">{r.mem_type}</td>
               <td className="whitespace-nowrap px-2.5 py-1.5">
-                {r.has_pe_header ? (
-                  <span className="rounded border border-[#442328] bg-[#1E1416] px-1.5 py-0.2 font-semibold text-[#E06464]">
-                    MZ/PE HIT
-                  </span>
-                ) : r.shellcode_indicator ? (
-                  <span className="rounded border border-[#3D311E] bg-[#1C1812] px-1.5 py-0.2 font-semibold text-[#D4A24C]">
-                    SHELLCODE
-                  </span>
-                ) : (
-                  <span className="text-zinc-500">NONE</span>
-                )}
+                <div className="flex flex-wrap items-center gap-1">
+                  {r.has_pe_header ? (
+                    <span className="rounded border border-[#442328] bg-[#1E1416] px-1.5 py-0.2 font-semibold text-[#E06464]">
+                      MZ/PE HIT
+                    </span>
+                  ) : r.shellcode_indicator ? (
+                    <span className="rounded border border-[#3D311E] bg-[#1C1812] px-1.5 py-0.2 font-semibold text-[#D4A24C]">
+                      SHELLCODE
+                    </span>
+                  ) : (
+                    <span className="text-zinc-500">NONE</span>
+                  )}
+                  {(r.yara_ram_matches ?? []).map((ym) => (
+                    <span
+                      key={ym}
+                      className="rounded border border-[#442328] bg-[#1E1416] px-1 py-0.2 text-[8.5px] font-semibold text-[#E06464]"
+                    >
+                      RAM:{ym}
+                    </span>
+                  ))}
+                </div>
               </td>
             </tr>
           ))}
@@ -2086,6 +2245,8 @@ function SigmaSubView({
   loading,
   togglingRuleId,
   addingRule,
+  sensorStatus,
+  onRefreshSensor,
   onRefresh,
   onToggleRule,
   onAddRule,
@@ -2095,6 +2256,8 @@ function SigmaSubView({
   loading: boolean
   togglingRuleId: string | null
   addingRule: boolean
+  sensorStatus?: SensorStatusSnapshot | null
+  onRefreshSensor?: () => Promise<void>
   onRefresh: () => Promise<void>
   onToggleRule: (ruleId: string) => Promise<void>
   onAddRule: (yamlContent: string) => Promise<boolean>
@@ -2203,13 +2366,40 @@ function SigmaSubView({
           />
         </div>
 
+        {/* v2.0 F19: Kernel Sensor Backend & Compiled ROBDD Pre-Filter Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E222A] bg-[#0B0D10] px-4 py-2 font-mono text-[9.5px]">
+          <div className="flex flex-wrap items-center gap-2 text-zinc-300">
+            <span className="font-semibold text-zinc-400 uppercase">SENSOR PRE-FILTER (ROBDD):</span>
+            <span className="rounded border border-[#24382E] bg-[#141A17] px-1.5 py-0.2 text-[#6FB38E]">
+              {sensorStatus?.active_backend || 'FallbackPollingBackend'}
+            </span>
+            <span className="rounded border border-[#272C35] bg-[#14171D] px-1.5 py-0.2 text-zinc-300 tabular-nums">
+              WESP: {sensorStatus?.wesp_status || 'ready_not_installed'} · EVAL:{' '}
+              {sensorStatus?.evaluated ?? 0} · DROPPED: {sensorStatus?.dropped ?? 0} (
+              {(sensorStatus?.drop_rate_pct ?? 0).toFixed(1)}%)
+            </span>
+            <span className="text-zinc-500">
+              INVARIANTS: {sensorStatus?.safety_invariants_locked !== false ? 'LOCKED (SACL/AMSI/DPAPI/P99 SAFE)' : 'CHECK'}
+            </span>
+          </div>
+          {onRefreshSensor && (
+            <button
+              type="button"
+              onClick={() => void onRefreshSensor()}
+              className="rounded border border-[#2B303A] bg-[#181C23] px-2 py-0.5 text-[9px] text-zinc-300 hover:bg-[#222731] cursor-pointer"
+            >
+              SYNC SENSOR
+            </button>
+          )}
+        </div>
+
         {/* Expandable Add Live Sigma YAML Rule Editor */}
         {editorOpen && (
           <form onSubmit={handleSubmitYaml} className="border-t border-[#1E222A] bg-[#0D0F13] p-4 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px]">
               <span className="flex items-center gap-1.5 font-semibold text-zinc-200">
                 <Code2 className="h-3.5 w-3.5 text-zinc-400" />
-                <span>LIVE SIGMA YAML COMPILER (POST /api/v3/sigma/rules)</span>
+                <span>LIVE SIGMA YAML COMPILER (POST /api/tracebox/v3/sigma/rules)</span>
               </span>
               <button
                 type="button"
@@ -2406,8 +2596,13 @@ function SigmaSubView({
                       }`}
                     >
                       <td className="px-3.5 py-2.5 align-top">
-                        <div className="font-sans text-[12px] font-medium text-zinc-100">
-                          {rule.title}
+                        <div className="flex flex-wrap items-center gap-1.5 font-sans text-[12px] font-medium text-zinc-100">
+                          <span>{rule.title}</span>
+                          {rule.rule_type === 'correlation' && (
+                            <span className="rounded border border-[#3D311E] bg-[#1C1812] px-1.5 py-0.2 font-mono text-[8.5px] font-semibold text-[#D4A24C]">
+                              SIGMA v2 CORR{rule.correlation_type ? `: ${rule.correlation_type.toUpperCase()}` : ''}
+                            </span>
+                          )}
                         </div>
                         <div className="text-[9.5px] text-zinc-500">{rule.id}</div>
                       </td>
@@ -2486,6 +2681,11 @@ function PersistenceAndHardeningSubView({
   loading,
   rescanning,
   lockingBaseline,
+  byovdStatus,
+  enforcingWdac = false,
+  wdacResult,
+  onRefreshByovd,
+  onEnforceWdac,
   onRefresh,
   onRescan,
   onLockBaseline,
@@ -2495,6 +2695,11 @@ function PersistenceAndHardeningSubView({
   loading: boolean
   rescanning: boolean
   lockingBaseline: boolean
+  byovdStatus?: ByovdStatusResponse | null
+  enforcingWdac?: boolean
+  wdacResult?: EnforceWdacResponse | null
+  onRefreshByovd?: () => Promise<void>
+  onEnforceWdac?: (dryRun: boolean) => Promise<void>
   onRefresh: () => Promise<void>
   onRescan: () => Promise<void>
   onLockBaseline: () => Promise<void>
@@ -2608,7 +2813,7 @@ function PersistenceAndHardeningSubView({
         <div className="grid grid-cols-1 gap-2.5 p-4 md:grid-cols-2 xl:grid-cols-5">
           {hardening.checks.length === 0 ? (
             <div className="col-span-full py-6 text-center font-mono text-xs text-zinc-500">
-              Waiting for host hardening audit from /api/v3/persistence…
+              Waiting for host hardening audit from /api/tracebox/v3/persistence…
             </div>
           ) : (
             hardening.checks.map((chk) => {
@@ -2688,6 +2893,117 @@ function PersistenceAndHardeningSubView({
                 </div>
               )
             })
+          )}
+        </div>
+      </section>
+
+      {/* v2.0 Wave 2: BYOVD LOLDrivers Scanner & WDAC Kernel Posture */}
+      <section className="obsidian-panel rounded-md overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E222A] bg-[#13161B] px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="h-3.5 w-3.5 text-[#D4A24C]" />
+            <div>
+              <h3 className="text-[11px] font-semibold tracking-[0.12em] text-zinc-200 uppercase">
+                BYOVD LOLDrivers &amp; WDAC Kernel Blocklist Posture
+              </h3>
+              <p className="font-mono text-[9.5px] text-zinc-500">
+                ENUMDEVICEDRIVERS + AUTHENTICODE + HVCI/VBS · {byovdStatus?.loldrivers_index_count ?? 0} SIGNATURES
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[9.5px]">
+            {onRefreshByovd && (
+              <button
+                type="button"
+                onClick={() => void onRefreshByovd()}
+                className="rounded border border-[#2B303A] bg-[#181C23] px-2.5 py-1 text-zinc-300 hover:bg-[#222731] cursor-pointer"
+              >
+                SYNC BYOVD
+              </button>
+            )}
+            {onEnforceWdac && (
+              <>
+                <button
+                  type="button"
+                  disabled={enforcingWdac}
+                  onClick={() => void onEnforceWdac(true)}
+                  className="rounded border border-[#3D311E] bg-[#1C1812] px-2.5 py-1 font-semibold text-[#D4A24C] hover:bg-[#262016] disabled:opacity-50 cursor-pointer"
+                >
+                  DRY-RUN WDAC POLICY
+                </button>
+                <button
+                  type="button"
+                  disabled={enforcingWdac}
+                  onClick={() => void onEnforceWdac(false)}
+                  className="rounded border border-[#24382E] bg-[#141A17] px-2.5 py-1 font-semibold text-[#6FB38E] hover:bg-[#19231E] disabled:opacity-50 cursor-pointer"
+                >
+                  ENFORCE WDAC
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="space-y-2 p-3.5 font-mono text-[10px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`rounded border px-1.5 py-0.5 ${
+                byovdStatus?.hvci_enabled
+                  ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                  : 'border-[#3D311E] bg-[#1C1812] text-[#D4A24C]'
+              }`}
+            >
+              HVCI: {byovdStatus?.hvci_enabled ? 'ENABLED' : 'OFF'}
+            </span>
+            <span
+              className={`rounded border px-1.5 py-0.5 ${
+                byovdStatus?.vbs_enabled
+                  ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                  : 'border-[#3D311E] bg-[#1C1812] text-[#D4A24C]'
+              }`}
+            >
+              VBS: {byovdStatus?.vbs_enabled ? 'ENABLED' : 'OFF'}
+            </span>
+            <span
+              className={`rounded border px-1.5 py-0.5 ${
+                byovdStatus?.vulnerable_driver_blocklist_enabled
+                  ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                  : 'border-[#3D311E] bg-[#1C1812] text-[#D4A24C]'
+              }`}
+            >
+              MS BLOCKLIST: {byovdStatus?.vulnerable_driver_blocklist_enabled ? 'ON' : 'OFF'}
+            </span>
+            <span className="rounded border border-[#272C35] bg-[#14171D] px-1.5 py-0.5 text-zinc-300">
+              WDAC: {byovdStatus?.wdac_posture_status || 'Unknown'}
+            </span>
+            <span className="text-zinc-400 tabular-nums">
+              Loaded Drivers: {byovdStatus?.loaded_drivers_count ?? 0} · Suspicious:{' '}
+              {byovdStatus?.suspicious_drivers_count ?? 0} · Alerts: {byovdStatus?.byovd_alerts_count ?? 0}
+            </span>
+          </div>
+
+          {wdacResult && (
+            <div className="rounded border border-[#272C35] bg-[#0B0D10] px-3 py-1.5 text-[9.5px] text-zinc-300">
+              WDAC Action ({wdacResult.dry_run ? 'DRY-RUN' : 'ENFORCE'}): {wdacResult.message || wdacResult.wdac_posture_status}
+              {wdacResult.policy_path ? ` · ${wdacResult.policy_path}` : ''}
+            </div>
+          )}
+
+          {byovdStatus && byovdStatus.byovd_alerts.length > 0 && (
+            <div className="space-y-1">
+              {byovdStatus.byovd_alerts.slice(0, 5).map((al) => (
+                <div
+                  key={al.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#442328] bg-[#181214] px-2.5 py-1 text-[10px]"
+                >
+                  <span className="font-semibold text-[#E06464]">
+                    {al.driver_name} ({al.cve}) · {al.severity}
+                  </span>
+                  <span className="text-zinc-400">{al.summary}</span>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       </section>

@@ -1,7 +1,8 @@
 use crate::engine::types::{
     DnsCacheEntry, FirewallRuleResult, ListeningPort, LiveProcess, ProbeResult,
-    ProcessControlResult, RuntimePolicy,
+    ProcessControlResult, RuntimePolicy, WfpRuleSpec,
 };
+use crate::engine::wfp::WfpManager;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -88,7 +89,10 @@ pub struct RuleMatch {
 // ============================================================================
 
 fn extract_basename_lower(path_or_name: &str) -> String {
-    let trimmed = path_or_name.trim().trim_matches('"');
+    let trimmed = path_or_name
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches(['\\', '/']);
     let base = trimmed
         .rsplit(['\\', '/'])
         .next()
@@ -118,7 +122,7 @@ pub fn is_protected_pid(pid: u32, name: &str, exe: &str) -> bool {
 }
 
 /// Compute and cache ancestor PIDs of this process so tracebox never terminates its own parent chain.
-fn protected_ancestor_pids() -> &'static HashSet<u32> {
+pub fn protected_ancestor_pids() -> &'static HashSet<u32> {
     static ANCESTORS: OnceLock<HashSet<u32>> = OnceLock::new();
     ANCESTORS.get_or_init(|| {
         let mut set = HashSet::new();
@@ -147,6 +151,11 @@ fn protected_ancestor_pids() -> &'static HashSet<u32> {
         }
         set
     })
+}
+
+/// Returns `true` only if `pid` is safe to inspect/suspend (not protected OS/EDR/VPN or an ancestor).
+pub fn is_pid_safe_to_inspect_or_contain(pid: u32, name: &str, exe: &str) -> bool {
+    !is_protected_pid(pid, name, exe) && !protected_ancestor_pids().contains(&pid)
 }
 
 /// Real Windows Administrator elevation check using `OpenProcessToken` + `GetTokenInformation(TokenElevation)`.
@@ -283,7 +292,7 @@ mod win32_nt {
 
     fn resolve_ntdll_proc(symbol: &[u8]) -> Result<NtProcessFn, String> {
         unsafe {
-            let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
             if ntdll.is_null() {
                 return Err("Failed to acquire handle to ntdll.dll".to_string());
             }
@@ -562,68 +571,14 @@ fn collect_local_nic_ips() -> HashSet<IpAddr> {
     set
 }
 
-fn run_hidden_powershell(script: &str, timeout: Duration) -> Result<(i32, String, String), String> {
-    let mut cmd = Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        script,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn PowerShell: {e}"))?;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|e| format!("Failed to collect PowerShell output: {e}"))?;
-                let code = output.status.code().unwrap_or(-1);
-                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-                return Ok((code, stdout, stderr));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("PowerShell command timed out".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("Failed polling PowerShell process: {e}"));
-            }
-        }
-    }
-}
-
-/// Validate that `ip` is a public routable IP (rejecting private, loopback, Tailscale, multicast,
-/// unspecified, link-local, and local NIC addresses) and build/apply a Windows Defender Firewall rule.
-pub fn handle_firewall_rule(ip: &str, action: &str) -> Result<FirewallRuleResult, String> {
-    let raw_ip = ip.trim();
-    if raw_ip.is_empty() {
+pub fn validate_public_ip(raw_ip: &str) -> Result<IpAddr, String> {
+    let trimmed = raw_ip.trim();
+    if trimmed.is_empty() {
         return Err("IP address is required.".to_string());
     }
-
-    let parsed: IpAddr = raw_ip
+    let parsed: IpAddr = trimmed
         .parse()
-        .map_err(|_| format!("Invalid IP address: '{raw_ip}'."))?;
+        .map_err(|_| format!("Invalid IP address: '{trimmed}'."))?;
 
     let restriction = match parsed {
         IpAddr::V4(v4) => is_restricted_ipv4(v4),
@@ -640,6 +595,75 @@ pub fn handle_firewall_rule(ip: &str, action: &str) -> Result<FirewallRuleResult
             "Safety refusal: IP {parsed} belongs to a local host network interface."
         ));
     }
+    Ok(parsed)
+}
+
+pub fn parse_protocol_num(proto: Option<&str>) -> Result<Option<u8>, String> {
+    let Some(raw) = proto.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "tcp" | "6" => Ok(Some(6)),
+        "udp" | "17" => Ok(Some(17)),
+        "icmp" | "1" => Ok(Some(1)),
+        other => other
+            .parse::<u8>()
+            .map(Some)
+            .map_err(|_| format!("Unsupported protocol '{other}'. Expected tcp, udp, icmp, or IP protocol number.")),
+    }
+}
+
+/// Validate that `ip` is a public routable IP (rejecting private, loopback, Tailscale, multicast,
+/// unspecified, link-local, and local NIC addresses) and build/apply a native Win32 WFP block rule.
+pub fn handle_firewall_rule(ip: &str, action: &str) -> Result<FirewallRuleResult, String> {
+    let clean = ip.trim();
+    if clean.is_empty() {
+        return Err("IP address is required.".to_string());
+    }
+    let wfp = WfpManager::new();
+    handle_firewall_rule_with_wfp(&wfp, Some(clean), None, None, None, action)
+}
+
+/// Native Win32 WFP firewall rule builder & enforcer supporting per-IP, per-port, protocol,
+/// per-app (`FwpmGetAppIdFromFileName0`), and composite rules without spawning PowerShell.
+pub fn handle_firewall_rule_with_wfp(
+    wfp: &WfpManager,
+    ip: Option<&str>,
+    remote_port: Option<u16>,
+    protocol: Option<&str>,
+    app_path: Option<&str>,
+    action: &str,
+) -> Result<FirewallRuleResult, String> {
+    let clean_ip = ip.map(str::trim).filter(|s| !s.is_empty());
+    let parsed_ip = match clean_ip {
+        Some(raw) => Some(validate_public_ip(raw)?),
+        None => None,
+    };
+
+    let clean_app = app_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref app) = clean_app {
+        if is_protected_pid(9999, "", app) {
+            return Err(format!(
+                "Safety refusal: '{app}' is protected by tracebox OS safety guardrails."
+            ));
+        }
+    }
+
+    if let Some(0) = remote_port {
+        return Err("Remote port must be between 1 and 65535.".to_string());
+    }
+
+    let proto_num = parse_protocol_num(protocol)?;
+
+    if parsed_ip.is_none() && remote_port.is_none() && clean_app.is_none() {
+        return Err(
+            "Firewall rule requires at least one selector (ip, remote_port, or app_path)."
+                .to_string(),
+        );
+    }
 
     let norm_action = match action.trim().to_ascii_lowercase().as_str() {
         "" | "generate_cmd" | "preview" => "generate_cmd",
@@ -651,11 +675,46 @@ pub fn handle_firewall_rule(ip: &str, action: &str) -> Result<FirewallRuleResult
         }
     };
 
-    let canonical_ip = parsed.to_string();
-    let rule_name = format!("Tracebox-Block-{canonical_ip}");
-    let powershell_cmd = format!(
-        r#"New-NetFirewallRule -DisplayName "{rule_name}" -Direction Outbound -Action Block -RemoteAddress {canonical_ip}"#
-    );
+    let canonical_ip = parsed_ip.map(|p| p.to_string()).unwrap_or_default();
+    let mut name_parts = Vec::new();
+    if !canonical_ip.is_empty() {
+        name_parts.push(canonical_ip.clone());
+    }
+    if let Some(port) = remote_port {
+        name_parts.push(format!("p{port}"));
+    }
+    if let Some(ref app) = clean_app {
+        name_parts.push(extract_basename_lower(app));
+    }
+    let rule_name = format!("Tracebox-Block-{}", name_parts.join("-"));
+
+    let mut ps_parts = vec![format!(
+        r#"New-NetFirewallRule -DisplayName "{rule_name}" -Direction Outbound -Action Block"#
+    )];
+    if !canonical_ip.is_empty() {
+        ps_parts.push(format!("-RemoteAddress {canonical_ip}"));
+    }
+    if let Some(port) = remote_port {
+        ps_parts.push(format!("-RemotePort {port}"));
+    }
+    if let Some(proto) = proto_num {
+        let pname = match proto {
+            6 => "TCP".to_string(),
+            17 => "UDP".to_string(),
+            1 => "ICMPv4".to_string(),
+            n => n.to_string(),
+        };
+        ps_parts.push(format!("-Protocol {pname}"));
+    }
+    if let Some(ref app) = clean_app {
+        ps_parts.push(format!(r#"-Program "{app}""#));
+    }
+    let powershell_cmd = ps_parts.join(" ");
+    let proto_str = proto_num.map(|p| match p {
+        6 => "TCP".to_string(),
+        17 => "UDP".to_string(),
+        n => n.to_string(),
+    });
     let admin = is_windows_admin();
 
     if norm_action == "generate_cmd" {
@@ -668,7 +727,14 @@ pub fn handle_firewall_rule(ip: &str, action: &str) -> Result<FirewallRuleResult
             is_admin: admin,
             rule_name,
             audit_hash: None,
-            message: "Safe Windows Defender Firewall outbound block command generated.".to_string(),
+            message: "Safe Windows Firewall outbound block preview generated (native WFP ready).".to_string(),
+            backend: Some("win32_wfp_preview".to_string()),
+            wfp_filter_id: None,
+            wfp_filter_ids: Vec::new(),
+            latency_ms: None,
+            remote_port,
+            protocol: proto_str,
+            app_path: clean_app,
         });
     }
 
@@ -682,47 +748,55 @@ pub fn handle_firewall_rule(ip: &str, action: &str) -> Result<FirewallRuleResult
             is_admin: false,
             rule_name,
             audit_hash: None,
-            message: "Engine is running non-elevated. Run the provided PowerShell command in an Administrator terminal to enforce the Windows Firewall rule.".to_string(),
+            message: "Engine is running non-elevated. Run elevated for native Win32 WFP enforcement, or use the provided PowerShell command in an Administrator terminal.".to_string(),
+            backend: Some("elevation_required".to_string()),
+            wfp_filter_id: None,
+            wfp_filter_ids: Vec::new(),
+            latency_ms: None,
+            remote_port,
+            protocol: proto_str,
+            app_path: clean_app,
         });
     }
 
-    let ps_script = format!(
-        r#"$existing = Get-NetFirewallRule -DisplayName "{rule_name}" -ErrorAction SilentlyContinue; if (-not $existing) {{ {powershell_cmd} | Out-Null }}; Write-Output "APPLIED:{rule_name}""#
-    );
-    match run_hidden_powershell(&ps_script, Duration::from_secs(8)) {
-        Ok((0, _stdout, _stderr)) => Ok(FirewallRuleResult {
-            status: "applied".to_string(),
-            ip: canonical_ip,
-            action: norm_action.to_string(),
-            powershell_cmd,
-            applied: true,
-            is_admin: true,
-            rule_name: rule_name.clone(),
-            audit_hash: None,
-            message: format!(
-                "Windows Defender Firewall rule '{rule_name}' applied on local host."
-            ),
-        }),
-        Ok((code, stdout, stderr)) => {
-            let err_txt = if !stderr.trim().is_empty() {
-                stderr.trim().to_string()
-            } else if !stdout.trim().is_empty() {
-                stdout.trim().to_string()
+    let spec = WfpRuleSpec {
+        ip: (!canonical_ip.is_empty()).then_some(canonical_ip.clone()),
+        remote_port,
+        protocol: proto_num,
+        app_path: clean_app.clone(),
+        rule_name: rule_name.clone(),
+        description: "tracebox v2.0 native Win32 WFP outbound containment".to_string(),
+    };
+
+    match wfp.add_block_filter(&spec) {
+        Ok(records) => {
+            let filter_ids: Vec<u64> = records.iter().map(|r| r.filter_id).collect();
+            let primary_id = filter_ids.first().copied();
+            let avg_latency = if records.is_empty() {
+                0.0
             } else {
-                format!("exit code {code}")
+                let sum: f64 = records.iter().map(|r| r.latency_ms).sum();
+                ((sum / records.len() as f64) * 1000.0).round() / 1000.0
             };
             Ok(FirewallRuleResult {
-                status: "failed".to_string(),
+                status: "applied".to_string(),
                 ip: canonical_ip,
                 action: norm_action.to_string(),
                 powershell_cmd,
-                applied: false,
+                applied: true,
                 is_admin: true,
-                rule_name,
+                rule_name: rule_name.clone(),
                 audit_hash: None,
                 message: format!(
-                    "Windows Firewall rule execution failed ({err_txt}); command returned for manual application."
+                    "Native Win32 WFP dynamic filter '{rule_name}' (id={primary_id:?}) applied in {avg_latency:.3} ms."
                 ),
+                backend: Some("win32_wfp_dynamic".to_string()),
+                wfp_filter_id: primary_id,
+                wfp_filter_ids: filter_ids,
+                latency_ms: Some(avg_latency),
+                remote_port,
+                protocol: proto_str,
+                app_path: clean_app,
             })
         }
         Err(err) => Ok(FirewallRuleResult {
@@ -734,7 +808,16 @@ pub fn handle_firewall_rule(ip: &str, action: &str) -> Result<FirewallRuleResult
             is_admin: true,
             rule_name,
             audit_hash: None,
-            message: format!("Windows Firewall execution failed: {err}"),
+            message: format!(
+                "Native Win32 WFP filter enforcement failed ({err}); command returned for manual application."
+            ),
+            backend: Some("win32_wfp_dynamic".to_string()),
+            wfp_filter_id: None,
+            wfp_filter_ids: Vec::new(),
+            latency_ms: None,
+            remote_port,
+            protocol: proto_str,
+            app_path: clean_app,
         }),
     }
 }
@@ -1113,13 +1196,14 @@ pub fn evaluate_processes(policies: &[RuntimePolicy], processes: &[LiveProcess])
     matches
 }
 
-/// Evaluate local listening ports and return exposed sensitive listeners as:
+/// Exposed listening port finding:
 /// `(port, address, exposure, pid, process_name, recommendation_note, risk_score)`.
-pub fn evaluate_listening_ports(
-    ports: &[ListeningPort],
-) -> Vec<(u16, String, String, Option<u32>, String, String, f64)> {
+pub type ExposedPortFinding = (u16, String, String, Option<u32>, String, String, f64);
+
+/// Evaluate local listening ports and return exposed sensitive listeners.
+pub fn evaluate_listening_ports(ports: &[ListeningPort]) -> Vec<ExposedPortFinding> {
     let mut seen: HashSet<(u16, String)> = HashSet::new();
-    let mut findings: Vec<(u16, String, String, Option<u32>, String, String, f64)> = Vec::new();
+    let mut findings: Vec<ExposedPortFinding> = Vec::new();
 
     for lp in ports {
         let exposure_u = lp.exposure.trim().to_ascii_uppercase();
@@ -1473,6 +1557,40 @@ mod tests {
         assert_eq!(res.rule_name, "Tracebox-Block-198.51.100.42");
         assert!(res.powershell_cmd.contains("New-NetFirewallRule"));
         assert!(res.powershell_cmd.contains("198.51.100.42"));
+        assert_eq!(res.backend.as_deref(), Some("win32_wfp_preview"));
+
+        let wfp = WfpManager::new();
+        assert!(handle_firewall_rule_with_wfp(
+            &wfp,
+            None,
+            None,
+            None,
+            Some(r"C:\Program Files\tracebox\tracebox.exe"),
+            "generate_cmd"
+        )
+        .is_err());
+        assert!(handle_firewall_rule_with_wfp(
+            &wfp,
+            None,
+            None,
+            None,
+            Some(r"C:\Windows\System32\lsass.exe"),
+            "generate_cmd"
+        )
+        .is_err());
+
+        let app_port_res = handle_firewall_rule_with_wfp(
+            &wfp,
+            Some("198.51.100.42"),
+            Some(443),
+            Some("tcp"),
+            Some(r"C:\Temp\evil.exe"),
+            "generate_cmd",
+        )
+        .expect("composite rule preview");
+        assert_eq!(app_port_res.remote_port, Some(443));
+        assert_eq!(app_port_res.protocol.as_deref(), Some("TCP"));
+        assert_eq!(app_port_res.app_path.as_deref(), Some(r"C:\Temp\evil.exe"));
     }
 
     #[test]
@@ -1639,5 +1757,13 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_is_protected_pid_trailing_backslash() {
+        assert!(is_protected_pid(9999, "", r"C:\Some\tracebox.exe\"));
+        assert!(is_protected_pid(9999, "", r"C:/Some/tracebox.exe/"));
+        assert!(is_protected_pid(9999, r"tracebox.exe\", ""));
+        assert!(!is_protected_pid(9999, "", r"C:\Temp\evil.exe\"));
     }
 }

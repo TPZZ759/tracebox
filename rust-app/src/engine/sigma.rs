@@ -22,9 +22,15 @@ use crate::engine::types::{utc_now_iso, SigmaHit, SigmaRuleSummary, SigmaStatus}
 
 /// Embedded 20 core tracebox Sigma rules (always armed standalone).
 pub const DEFAULT_SIGMA_RULES: &str = include_str!("../../../rules/sigma/tracebox_core_sigma.yml");
+/// Embedded 4 Hayabusa-compatible Sigma v2 temporal/count correlation rules.
+pub const DEFAULT_SIGMA_CORRELATION_RULES: &str =
+    include_str!("../../../rules/sigma/tracebox_sigma_v2_correlations.yml");
 
 const MAX_SEEN_HITS: usize = 50_000;
 const MAX_RECENT_HITS: usize = 100;
+const MAX_SIGMA_YAML_BYTES: usize = 262_144;
+const MAX_CORR_BUCKETS: usize = 2048;
+const MAX_BUCKET_EVENTS: usize = 128;
 
 fn level_to_severity(level: &str) -> &'static str {
     match level {
@@ -531,7 +537,6 @@ fn compile_field_spec(raw_key: &str, raw_val: &YamlValue) -> Result<CompiledFiel
             "re" => op = MatchOp::Regex,
             "all" => require_all = true,
             "cased" => cased = true,
-            "windash" | "base64" | "base64offset" => {}
             other => {
                 return Err(format!(
                     "Unsupported Sigma field modifier '|{other}' in '{raw_key}'"
@@ -544,6 +549,11 @@ fn compile_field_spec(raw_key: &str, raw_val: &YamlValue) -> Result<CompiledFiel
         YamlValue::Sequence(seq) => seq.iter().collect(),
         other => vec![other],
     };
+    if items.is_empty() {
+        return Err(format!(
+            "Sigma field '{raw_key}' cannot have an empty pattern list"
+        ));
+    }
 
     let mut patterns = Vec::with_capacity(items.len());
     for item in items {
@@ -678,9 +688,9 @@ fn yaml_to_json(v: &YamlValue) -> JsonValue {
 }
 
 #[derive(Debug, Clone)]
-struct CompiledSigmaRule {
-    id: String,
-    title: String,
+pub(crate) struct CompiledSigmaRule {
+    pub(crate) id: String,
+    pub(crate) title: String,
     level: String,
     description: String,
     logsource: HashMap<String, String>,
@@ -688,13 +698,29 @@ struct CompiledSigmaRule {
     mitre: Vec<String>,
     selections: HashMap<String, CompiledSelection>,
     condition_ast: CondNode,
-    raw_yaml: YamlValue,
+    pub(crate) raw_yaml: YamlValue,
     enabled: bool,
     hits: u64,
     rule_status: String,
 }
 
 impl CompiledSigmaRule {
+    pub(crate) fn eval_raw_event(&self, raw_event: &JsonValue, source_type: &str) -> bool {
+        let Some(obj) = raw_event.as_object() else {
+            return false;
+        };
+        let (norm_event, full_text) = normalize_event_fields(obj, source_type);
+        if !logsource_matches(self, source_type, &norm_event) {
+            return false;
+        }
+        let sel_results: HashMap<String, bool> = self
+            .selections
+            .iter()
+            .map(|(sname, sel)| (sname.clone(), sel.eval(&norm_event, &full_text)))
+            .collect();
+        self.condition_ast.eval(&sel_results)
+    }
+
     fn to_summary(&self) -> SigmaRuleSummary {
         SigmaRuleSummary {
             id: self.id.clone(),
@@ -710,8 +736,470 @@ impl CompiledSigmaRule {
             } else {
                 "disabled".to_string()
             },
+            rule_type: "detection".to_string(),
+            correlation_type: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CorrelationKind {
+    EventCount,
+    Temporal,
+    TemporalOrdered,
+}
+
+impl CorrelationKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::EventCount => "event_count",
+            Self::Temporal => "temporal",
+            Self::TemporalOrdered => "temporal_ordered",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CorrelationCondition {
+    gte: Option<u64>,
+    gt: Option<u64>,
+    lte: Option<u64>,
+    lt: Option<u64>,
+    eq: Option<u64>,
+}
+
+impl CorrelationCondition {
+    fn matches_count(&self, count: u64) -> bool {
+        if let Some(v) = self.gte {
+            if count < v {
+                return false;
+            }
+        }
+        if let Some(v) = self.gt {
+            if count <= v {
+                return false;
+            }
+        }
+        if let Some(v) = self.lte {
+            if count > v {
+                return false;
+            }
+        }
+        if let Some(v) = self.lt {
+            if count >= v {
+                return false;
+            }
+        }
+        if let Some(v) = self.eq {
+            if count != v {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledCorrelationRule {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    level: String,
+    description: String,
+    mitre: Vec<String>,
+    kind: CorrelationKind,
+    rules: Vec<String>,
+    group_by: Vec<String>,
+    timespan_secs: u64,
+    condition: CorrelationCondition,
+    generate: bool,
+    pub(crate) raw_yaml: YamlValue,
+    enabled: bool,
+    hits: u64,
+    rule_status: String,
+}
+
+impl CompiledCorrelationRule {
+    fn to_summary(&self) -> SigmaRuleSummary {
+        SigmaRuleSummary {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            level: self.level.clone(),
+            logsource: serde_json::json!({
+                "product": "windows",
+                "category": "correlation",
+                "correlation_type": self.kind.as_str(),
+                "timespan_secs": self.timespan_secs,
+                "rules": self.rules,
+            }),
+            mitre: self.mitre.clone(),
+            hits: self.hits,
+            enabled: self.enabled,
+            description: self.description.clone(),
+            status: if self.enabled {
+                self.rule_status.clone()
+            } else {
+                "disabled".to_string()
+            },
+            rule_type: "correlation".to_string(),
+            correlation_type: Some(self.kind.as_str().to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CompiledRuleEntry {
+    Detection(CompiledSigmaRule),
+    Correlation(CompiledCorrelationRule),
+}
+
+impl CompiledRuleEntry {
+    fn id(&self) -> &str {
+        match self {
+            Self::Detection(r) => &r.id,
+            Self::Correlation(r) => &r.id,
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        match self {
+            Self::Detection(r) => r.enabled,
+            Self::Correlation(r) => r.enabled,
+        }
+    }
+
+    fn set_enabled(&mut self, val: bool) {
+        match self {
+            Self::Detection(r) => r.enabled = val,
+            Self::Correlation(r) => r.enabled = val,
+        }
+    }
+
+    fn hits(&self) -> u64 {
+        match self {
+            Self::Detection(r) => r.hits,
+            Self::Correlation(r) => r.hits,
+        }
+    }
+
+    fn set_hits(&mut self, hits: u64) {
+        match self {
+            Self::Detection(r) => r.hits = hits,
+            Self::Correlation(r) => r.hits = hits,
+        }
+    }
+
+    fn raw_yaml(&self) -> &YamlValue {
+        match self {
+            Self::Detection(r) => &r.raw_yaml,
+            Self::Correlation(r) => &r.raw_yaml,
+        }
+    }
+
+    fn to_summary(&self) -> SigmaRuleSummary {
+        match self {
+            Self::Detection(r) => r.to_summary(),
+            Self::Correlation(r) => r.to_summary(),
+        }
+    }
+}
+
+fn parse_sigma_timespan_secs(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("Correlation timespan cannot be empty".to_string());
+    }
+    let (num_part, mult) = if let Some(s) = trimmed.strip_suffix("ms") {
+        let ms = s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("Invalid correlation timespan '{raw}'"))?;
+        if ms == 0 {
+            return Err("Correlation timespan must be greater than 0".to_string());
+        }
+        return Ok((ms / 1000).max(1));
+    } else if let Some(s) = trimmed.strip_suffix('s') {
+        (s.trim(), 1u64)
+    } else if let Some(s) = trimmed.strip_suffix('m') {
+        (s.trim(), 60u64)
+    } else if let Some(s) = trimmed.strip_suffix('h') {
+        (s.trim(), 3600u64)
+    } else if let Some(s) = trimmed.strip_suffix('d') {
+        (s.trim(), 86_400u64)
+    } else {
+        (trimmed.as_str(), 1u64)
+    };
+    let n = num_part
+        .parse::<u64>()
+        .map_err(|_| format!("Invalid correlation timespan '{raw}'"))?;
+    let total = n.saturating_mul(mult).min(i64::MAX as u64);
+    if total == 0 {
+        return Err("Correlation timespan must be greater than 0".to_string());
+    }
+    Ok(total)
+}
+
+fn parse_event_epoch_secs(obj: &Map<String, JsonValue>) -> i64 {
+    let ts_raw = first_non_empty(obj, &["timestamp", "ts"]);
+    if !ts_raw.is_empty() {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&ts_raw) {
+            return dt.timestamp();
+        }
+    }
+    chrono::Utc::now().timestamp()
+}
+
+fn compile_correlation_doc(
+    doc: &YamlValue,
+    known_rule_ids: &HashSet<String>,
+) -> Result<CompiledCorrelationRule, String> {
+    let map = doc
+        .as_mapping()
+        .ok_or_else(|| "Sigma correlation document must be a YAML mapping".to_string())?;
+
+    let get_str = |key: &str| -> String {
+        map.get(YamlValue::String(key.to_string()))
+            .and_then(yaml_scalar_to_string)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+
+    let title = get_str("title");
+    if title.is_empty() {
+        return Err("Sigma correlation rule is missing required 'title' field".to_string());
+    }
+
+    let corr_val = map
+        .get(YamlValue::String("correlation".to_string()))
+        .and_then(|v| v.as_mapping())
+        .ok_or_else(|| format!("Sigma rule '{title}' is missing 'correlation' mapping"))?;
+
+    let kind_raw = corr_val
+        .get(YamlValue::String("type".to_string()))
+        .and_then(yaml_scalar_to_string)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let kind = match kind_raw.as_str() {
+        "event_count" => CorrelationKind::EventCount,
+        "temporal" => CorrelationKind::Temporal,
+        "temporal_ordered" => CorrelationKind::TemporalOrdered,
+        other => {
+            return Err(format!(
+                "Unsupported correlation type '{other}' in '{title}' (expected event_count, temporal, or temporal_ordered)"
+            ));
+        }
+    };
+
+    let timespan_raw = corr_val
+        .get(YamlValue::String("timespan".to_string()))
+        .or_else(|| corr_val.get(YamlValue::String("timeframe".to_string())))
+        .and_then(yaml_scalar_to_string)
+        .ok_or_else(|| format!("Correlation rule '{title}' is missing required 'timespan'"))?;
+    let timespan_secs = parse_sigma_timespan_secs(&timespan_raw)?;
+
+    let rules_val = corr_val
+        .get(YamlValue::String("rules".to_string()))
+        .ok_or_else(|| format!("Correlation rule '{title}' is missing required 'rules' list"))?;
+    let mut rules: Vec<String> = match rules_val {
+        YamlValue::Sequence(seq) => {
+            let mut list = Vec::with_capacity(seq.len());
+            for item in seq {
+                let s = match item {
+                    YamlValue::String(s) => s.trim().to_string(),
+                    _ => {
+                        return Err(format!(
+                            "Correlation rule '{title}' 'rules' entries must be rule ID strings"
+                        ));
+                    }
+                };
+                if s.is_empty() {
+                    return Err(format!("Correlation rule '{title}' contains empty rule reference"));
+                }
+                list.push(s);
+            }
+            list
+        }
+        YamlValue::String(s) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        _ => {
+            return Err(format!(
+                "Correlation rule '{title}' 'rules' must be a non-empty list of rule IDs"
+            ));
+        }
+    };
+    if rules.is_empty() {
+        return Err(format!("Correlation rule '{title}' must reference at least one rule"));
+    }
+    for ref_id in &rules {
+        if !known_rule_ids.contains(ref_id) {
+            return Err(format!(
+                "Correlation rule '{title}' references unknown base rule '{ref_id}'"
+            ));
+        }
+    }
+    if matches!(kind, CorrelationKind::Temporal | CorrelationKind::TemporalOrdered) && rules.len() < 2 {
+        return Err(format!(
+            "Correlation rule '{title}' ({}) requires at least 2 referenced rules",
+            kind.as_str()
+        ));
+    }
+
+    let group_by: Vec<String> = match corr_val.get(YamlValue::String("group-by".to_string())) {
+        None | Some(YamlValue::Null) => Vec::new(),
+        Some(YamlValue::Sequence(seq)) => {
+            let mut out = Vec::with_capacity(seq.len());
+            for item in seq {
+                let YamlValue::String(s) = item else {
+                    return Err(format!(
+                        "Correlation rule '{title}' 'group-by' must contain only field name strings"
+                    ));
+                };
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(format!(
+                        "Correlation rule '{title}' 'group-by' contains empty field name"
+                    ));
+                }
+                out.push(trimmed.to_ascii_lowercase());
+            }
+            out
+        }
+        Some(YamlValue::String(s)) if !s.trim().is_empty() => {
+            vec![s.trim().to_ascii_lowercase()]
+        }
+        _ => {
+            return Err(format!(
+                "Correlation rule '{title}' 'group-by' must be a string or list of field name strings"
+            ));
+        }
+    };
+
+    let mut condition = CorrelationCondition::default();
+    let mut has_explicit_cond = false;
+    if let Some(cond_raw) = corr_val.get(YamlValue::String("condition".to_string())) {
+        let cond_map = cond_raw.as_mapping().ok_or_else(|| {
+            format!("Correlation rule '{title}' 'condition' must be a mapping")
+        })?;
+        for (k, v) in cond_map {
+            let Some(k_str) = yaml_scalar_to_string(k) else {
+                return Err(format!("Invalid condition operator in correlation rule '{title}'"));
+            };
+            let op = k_str.trim().to_ascii_lowercase();
+            let threshold = v.as_i64().ok_or_else(|| {
+                format!("Correlation threshold '{op}' in '{title}' must be an integer")
+            })?;
+            if threshold <= 0 {
+                return Err(format!(
+                    "Correlation threshold '{op}' in '{title}' must be > 0 (got {threshold})"
+                ));
+            }
+            let val_u = threshold as u64;
+            has_explicit_cond = true;
+            match op.as_str() {
+                "gte" => condition.gte = Some(val_u),
+                "gt" => condition.gt = Some(val_u),
+                "lte" => condition.lte = Some(val_u),
+                "lt" => condition.lt = Some(val_u),
+                "eq" => condition.eq = Some(val_u),
+                other => {
+                    return Err(format!(
+                        "Unsupported correlation condition operator '{other}' in '{title}'"
+                    ));
+                }
+            }
+        }
+    }
+    if kind == CorrelationKind::EventCount && !has_explicit_cond {
+        return Err(format!(
+            "event_count correlation rule '{title}' requires a 'condition' threshold (e.g. gte: 3)"
+        ));
+    }
+
+    let generate = match corr_val.get(YamlValue::String("generate".to_string())) {
+        None | Some(YamlValue::Null) => true,
+        Some(YamlValue::Bool(b)) => *b,
+        Some(other) => {
+            return Err(format!(
+                "Correlation rule '{title}' 'generate' must be boolean, got {other:?}"
+            ));
+        }
+    };
+
+    let mut rule_id = get_str("id");
+    if rule_id.is_empty() {
+        let slug: String = title
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let slug = slug.trim_matches('-');
+        let slug = if slug.is_empty() {
+            "corr"
+        } else if slug.len() > 24 {
+            &slug[..24]
+        } else {
+            slug
+        };
+        let short_hash = &sha256_hex(&format!("{title}|{}|{}", kind.as_str(), rules.join(",")))[..8];
+        rule_id = format!("corr-{slug}-{short_hash}");
+    }
+
+    let level_raw = get_str("level").to_ascii_lowercase();
+    let level = match level_raw.as_str() {
+        "critical" | "high" | "medium" | "low" | "informational" | "info" => level_raw,
+        _ => "high".to_string(),
+    };
+    let rule_status = {
+        let st = get_str("status");
+        if st.is_empty() {
+            "stable".to_string()
+        } else {
+            st
+        }
+    };
+    let mitre = extract_mitre_tags(map.get(YamlValue::String("tags".to_string())));
+
+    // Preserve rule order as written in YAML
+    let _ = &mut rules;
+
+    Ok(CompiledCorrelationRule {
+        id: rule_id,
+        title,
+        level,
+        description: get_str("description"),
+        mitre,
+        kind,
+        rules,
+        group_by,
+        timespan_secs,
+        condition,
+        generate,
+        raw_yaml: doc.clone(),
+        enabled: true,
+        hits: 0,
+        rule_status,
+    })
+}
+
+pub(crate) fn compile_sigma_yaml_docs(yaml_content: &str) -> Result<Vec<CompiledSigmaRule>, String> {
+    let text = yaml_content.trim();
+    if text.is_empty() {
+        return Err("Sigma YAML content cannot be empty".to_string());
+    }
+    let mut docs = Vec::new();
+    for doc_de in YamlDeserializer::from_str(text) {
+        let val = YamlValue::deserialize(doc_de)
+            .map_err(|e| format!("Invalid YAML syntax: {e}"))?;
+        if !val.is_null() {
+            docs.push(val);
+        }
+    }
+    if docs.is_empty() {
+        return Err("No Sigma rule document found in YAML payload".to_string());
+    }
+    let mut compiled_list = Vec::with_capacity(docs.len());
+    for doc in &docs {
+        compiled_list.push(compile_sigma_doc(doc)?);
+    }
+    Ok(compiled_list)
 }
 
 fn compile_sigma_doc(doc: &YamlValue) -> Result<CompiledSigmaRule, String> {
@@ -909,17 +1397,19 @@ fn normalize_event_fields(
         };
     }
 
+    if !proc_name.is_empty() {
+        let base_proc = extract_basename(&proc_name);
+        fields.insert("originalfilename".to_string(), base_proc.clone());
+        fields
+            .entry("processname".to_string())
+            .or_insert(base_proc);
+    }
     if !image.is_empty() {
         fields.insert("image".to_string(), image.clone());
+        let base_img = extract_basename(&image);
         fields
             .entry("processname".to_string())
-            .or_insert_with(|| image.clone());
-    }
-    if !proc_name.is_empty() {
-        fields.insert("originalfilename".to_string(), extract_basename(&proc_name));
-        fields
-            .entry("processname".to_string())
-            .or_insert_with(|| proc_name.clone());
+            .or_insert(base_img);
     }
 
     let mut parent_image = first_non_empty(obj, &["parent_image", "ParentImage", "parent_name"]);
@@ -1208,11 +1698,16 @@ fn extract_u32_field(obj: &Map<String, JsonValue>, keys: &[&str]) -> Option<u32>
 // Thread-Safe LiveSigmaEngine
 // ============================================================================
 
+type CorrWindowKey = (String, String);
+type CorrWindowEntry = (i64, String, String);
+
 struct SigmaInner {
     rules_dir: Option<PathBuf>,
     rule_order: Vec<String>,
-    rules: HashMap<String, CompiledSigmaRule>,
+    rules: HashMap<String, CompiledRuleEntry>,
     custom_docs: HashMap<String, YamlValue>,
+    corr_windows: HashMap<CorrWindowKey, VecDeque<CorrWindowEntry>>,
+    corr_bucket_order: VecDeque<CorrWindowKey>,
     total_evaluations: u64,
     total_hits: u64,
     seen_hits: HashSet<(String, String)>,
@@ -1236,9 +1731,9 @@ impl SigmaInner {
         true
     }
 
-    fn insert_rule(&mut self, compiled: CompiledSigmaRule, is_custom: bool) {
-        let id = compiled.id.clone();
-        let raw_doc = compiled.raw_yaml.clone();
+    fn insert_rule(&mut self, compiled: CompiledRuleEntry, is_custom: bool) {
+        let id = compiled.id().to_string();
+        let raw_doc = compiled.raw_yaml().clone();
         if !self.rules.contains_key(&id) {
             self.rule_order.push(id.clone());
         }
@@ -1247,6 +1742,90 @@ impl SigmaInner {
             self.custom_docs.insert(id, raw_doc);
         }
     }
+
+    fn push_corr_event(
+        &mut self,
+        corr_id: &str,
+        group_key: &str,
+        ts_epoch: i64,
+        base_rule_id: &str,
+        ev_key: &str,
+        timespan_secs: u64,
+    ) -> Vec<(i64, String, String)> {
+        let bucket_key = (corr_id.to_string(), group_key.to_string());
+        if !self.corr_windows.contains_key(&bucket_key) {
+            if self.corr_bucket_order.len() >= MAX_CORR_BUCKETS {
+                if let Some(evict) = self.corr_bucket_order.pop_front() {
+                    self.corr_windows.remove(&evict);
+                }
+            }
+            self.corr_bucket_order.push_back(bucket_key.clone());
+        }
+        let q = self.corr_windows.entry(bucket_key).or_default();
+        // Maintain ascending ts_epoch order so out-of-order events evaluate and prune accurately
+        let insert_idx = q.partition_point(|(t, _, _)| *t <= ts_epoch);
+        q.insert(
+            insert_idx,
+            (ts_epoch, base_rule_id.to_string(), ev_key.to_string()),
+        );
+        let max_ts = q.back().map(|(t, _, _)| *t).unwrap_or(ts_epoch);
+        let span_i64 = i64::try_from(timespan_secs).unwrap_or(i64::MAX);
+        let cutoff = max_ts.saturating_sub(span_i64);
+        while let Some((front_ts, _, _)) = q.front() {
+            if *front_ts < cutoff {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        while q.len() > MAX_BUCKET_EVENTS {
+            q.pop_front();
+        }
+        q.iter().cloned().collect()
+    }
+}
+
+fn is_correlation_doc(doc: &YamlValue) -> bool {
+    doc.as_mapping()
+        .is_some_and(|m| m.contains_key(YamlValue::String("correlation".to_string())))
+}
+
+fn build_group_key(group_by: &[String], norm_event: &HashMap<String, String>) -> String {
+    if group_by.is_empty() {
+        return "_global".to_string();
+    }
+    let parts: Vec<String> = group_by
+        .iter()
+        .map(|field| {
+            let f_l = field.to_ascii_lowercase();
+            let v = norm_event
+                .get(&f_l)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "_none".to_string());
+            format!("{f_l}={v}")
+        })
+        .collect();
+    parts.join("|")
+}
+
+fn check_temporal_ordered_subsequence(
+    required_order: &[String],
+    window: &[(i64, String, String)],
+) -> bool {
+    if required_order.is_empty() {
+        return false;
+    }
+    let mut step = 0usize;
+    for (_, rid, _) in window {
+        if rid == &required_order[step] {
+            step += 1;
+            if step == required_order.len() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Thread-safe Live Community Sigma YAML detection engine.
@@ -1255,14 +1834,16 @@ pub struct LiveSigmaEngine {
 }
 
 impl LiveSigmaEngine {
-    /// Load Sigma YAML rules from `rules_dir` if present, falling back to `DEFAULT_SIGMA_RULES`
-    /// so all 20 bundled tracebox Sigma rules are always armed.
+    /// Load Sigma YAML rules from `rules_dir` if present, falling back to
+    /// `DEFAULT_SIGMA_RULES` + `DEFAULT_SIGMA_CORRELATION_RULES`.
     pub fn new(rules_dir: Option<&Path>) -> Self {
         let mut inner = SigmaInner {
             rules_dir: rules_dir.map(|p| p.to_path_buf()),
             rule_order: Vec::new(),
             rules: HashMap::new(),
             custom_docs: HashMap::new(),
+            corr_windows: HashMap::new(),
+            corr_bucket_order: VecDeque::with_capacity(64),
             total_evaluations: 0,
             total_hits: 0,
             seen_hits: HashSet::new(),
@@ -1270,7 +1851,10 @@ impl LiveSigmaEngine {
             recent_hits: VecDeque::with_capacity(MAX_RECENT_HITS),
         };
 
-        let mut loaded_from_dir = false;
+        let mut loaded_detection_from_dir = false;
+        let mut loaded_correlation_from_dir = false;
+        let mut pending_correlations: Vec<(YamlValue, bool)> = Vec::new();
+
         if let Some(dir) = rules_dir {
             if dir.is_dir() {
                 if let Ok(rd) = fs::read_dir(dir) {
@@ -1314,9 +1898,14 @@ impl LiveSigmaEngine {
                                     if val.is_null() {
                                         continue;
                                     }
-                                    if let Ok(compiled) = compile_sigma_doc(&val) {
-                                        inner.insert_rule(compiled, is_custom);
-                                        loaded_from_dir = true;
+                                    if is_correlation_doc(&val) {
+                                        pending_correlations.push((val, is_custom));
+                                    } else if let Ok(compiled) = compile_sigma_doc(&val) {
+                                        inner.insert_rule(
+                                            CompiledRuleEntry::Detection(compiled),
+                                            is_custom,
+                                        );
+                                        loaded_detection_from_dir = true;
                                     }
                                 }
                             }
@@ -1326,14 +1915,42 @@ impl LiveSigmaEngine {
             }
         }
 
-        if !loaded_from_dir {
+        if !loaded_detection_from_dir {
             for doc_de in YamlDeserializer::from_str(DEFAULT_SIGMA_RULES) {
                 if let Ok(val) = YamlValue::deserialize(doc_de) {
                     if val.is_null() {
                         continue;
                     }
                     if let Ok(compiled) = compile_sigma_doc(&val) {
-                        inner.insert_rule(compiled, false);
+                        inner.insert_rule(CompiledRuleEntry::Detection(compiled), false);
+                    }
+                }
+            }
+        }
+
+        let known_base_ids: HashSet<String> = inner
+            .rules
+            .iter()
+            .filter(|(_, entry)| matches!(entry, CompiledRuleEntry::Detection(_)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for (val, is_custom) in pending_correlations {
+            if let Ok(corr) = compile_correlation_doc(&val, &known_base_ids) {
+                inner.insert_rule(CompiledRuleEntry::Correlation(corr), is_custom);
+                loaded_correlation_from_dir = true;
+            }
+        }
+
+        if !loaded_correlation_from_dir {
+            for doc_de in YamlDeserializer::from_str(DEFAULT_SIGMA_CORRELATION_RULES) {
+                if let Ok(val) = YamlValue::deserialize(doc_de) {
+                    if val.is_null() {
+                        continue;
+                    }
+                    if is_correlation_doc(&val) {
+                        if let Ok(corr) = compile_correlation_doc(&val, &known_base_ids) {
+                            inner.insert_rule(CompiledRuleEntry::Correlation(corr), false);
+                        }
                     }
                 }
             }
@@ -1344,7 +1961,8 @@ impl LiveSigmaEngine {
         }
     }
 
-    /// Evaluate incoming normalized telemetry events against all enabled Sigma rules.
+    /// Evaluate incoming normalized telemetry events against all enabled Sigma rules
+    /// (both base detection rules and Sigma v2 temporal/count correlation rules).
     pub fn evaluate_events(&self, events: &[JsonValue], source_type: &str) -> Vec<SigmaHit> {
         if events.is_empty() {
             return Vec::new();
@@ -1355,16 +1973,33 @@ impl LiveSigmaEngine {
             Err(_) => return Vec::new(),
         };
 
-        let enabled_ids: Vec<String> = guard
+        let enabled_det_ids: Vec<String> = guard
             .rule_order
             .iter()
-            .filter(|id| guard.rules.get(*id).map(|r| r.enabled).unwrap_or(false))
+            .filter(|id| {
+                matches!(
+                    guard.rules.get(*id),
+                    Some(CompiledRuleEntry::Detection(r)) if r.enabled
+                )
+            })
             .cloned()
             .collect();
 
-        if enabled_ids.is_empty() {
+        if enabled_det_ids.is_empty() {
             return Vec::new();
         }
+
+        let enabled_corr_ids: Vec<String> = guard
+            .rule_order
+            .iter()
+            .filter(|id| {
+                matches!(
+                    guard.rules.get(*id),
+                    Some(CompiledRuleEntry::Correlation(c)) if c.enabled
+                )
+            })
+            .cloned()
+            .collect();
 
         let mut new_hits = Vec::new();
 
@@ -1375,11 +2010,40 @@ impl LiveSigmaEngine {
 
             let (norm_event, full_text) = normalize_event_fields(obj, source_type);
             let ev_key = event_dedup_id(obj, source_type);
+            let ev_epoch = parse_event_epoch_secs(obj);
             guard.total_evaluations += 1;
 
-            for rule_id in &enabled_ids {
+            let proc_label = extract_basename(
+                norm_event
+                    .get("image")
+                    .or_else(|| norm_event.get("processname"))
+                    .map(|s| s.as_str())
+                    .unwrap_or(""),
+            );
+            let detail_piece = norm_event
+                .get("commandline")
+                .or_else(|| norm_event.get("objectname"))
+                .or_else(|| norm_event.get("targetfilename"))
+                .or_else(|| norm_event.get("queryname"))
+                .or_else(|| norm_event.get("message"))
+                .map(|s| s.as_str())
+                .unwrap_or(&proc_label)
+                .to_string();
+            let ev_ts = {
+                let t = first_non_empty(obj, &["timestamp", "ts"]);
+                if t.is_empty() { utc_now_iso() } else { t }
+            };
+            let pid = extract_u32_field(obj, &["pid", "ProcessId"]);
+            let cmd_snip: String = norm_event
+                .get("commandline")
+                .map(|s| s.chars().take(240).collect())
+                .unwrap_or_default();
+
+            let mut fired_base_rules_for_event: Vec<String> = Vec::new();
+
+            for rule_id in &enabled_det_ids {
                 let matched = {
-                    let Some(rule) = guard.rules.get(rule_id) else {
+                    let Some(CompiledRuleEntry::Detection(rule)) = guard.rules.get(rule_id) else {
                         continue;
                     };
                     if !logsource_matches(rule, source_type, &norm_event) {
@@ -1401,8 +2065,24 @@ impl LiveSigmaEngine {
                     continue;
                 }
 
+                fired_base_rules_for_event.push(rule_id.clone());
+
+                // Check if an enabled correlation rule sets generate: false for this base rule
+                let suppressed_by_corr = enabled_corr_ids.iter().any(|cid| {
+                    matches!(
+                        guard.rules.get(cid),
+                        Some(CompiledRuleEntry::Correlation(c))
+                            if !c.generate && c.rules.iter().any(|r| r == rule_id)
+                    )
+                });
+                if suppressed_by_corr {
+                    continue;
+                }
+
                 let (r_id, r_title, r_level, r_mitre) = {
-                    let rule = guard.rules.get_mut(rule_id).unwrap();
+                    let Some(CompiledRuleEntry::Detection(rule)) = guard.rules.get_mut(rule_id) else {
+                        continue;
+                    };
                     rule.hits += 1;
                     (
                         rule.id.clone(),
@@ -1412,23 +2092,6 @@ impl LiveSigmaEngine {
                     )
                 };
                 guard.total_hits += 1;
-
-                let proc_label = extract_basename(
-                    norm_event
-                        .get("image")
-                        .or_else(|| norm_event.get("processname"))
-                        .map(|s| s.as_str())
-                        .unwrap_or(""),
-                );
-
-                let detail_piece = norm_event
-                    .get("commandline")
-                    .or_else(|| norm_event.get("objectname"))
-                    .or_else(|| norm_event.get("targetfilename"))
-                    .or_else(|| norm_event.get("queryname"))
-                    .or_else(|| norm_event.get("message"))
-                    .map(|s| s.as_str())
-                    .unwrap_or(&proc_label);
 
                 let mut summary = format!("[{}] {}", r_level.to_ascii_uppercase(), r_title);
                 if !proc_label.is_empty() {
@@ -1442,15 +2105,6 @@ impl LiveSigmaEngine {
                 let hit_digest = &sha256_hex(&format!("{r_id}|{ev_key}"))[..12];
                 let hit_id = format!("sig_{hit_digest}");
                 let now = utc_now_iso();
-                let ev_ts = {
-                    let t = first_non_empty(obj, &["timestamp", "ts"]);
-                    if t.is_empty() { now.clone() } else { t }
-                };
-                let pid = extract_u32_field(obj, &["pid", "ProcessId"]);
-                let cmd_snip: String = norm_event
-                    .get("commandline")
-                    .map(|s| s.chars().take(240).collect())
-                    .unwrap_or_default();
 
                 let hit = SigmaHit {
                     id: hit_id.clone(),
@@ -1461,14 +2115,14 @@ impl LiveSigmaEngine {
                     severity: level_to_severity(&r_level).to_string(),
                     mitre: r_mitre,
                     ts: now,
-                    timestamp: ev_ts,
+                    timestamp: ev_ts.clone(),
                     source_type: source_type.to_string(),
                     summary,
                     pid,
                     process_name: if proc_label.is_empty() {
                         None
                     } else {
-                        Some(proc_label)
+                        Some(proc_label.clone())
                     },
                     event_id: Some(ev_key.clone()),
                     details: serde_json::json!({
@@ -1489,16 +2143,135 @@ impl LiveSigmaEngine {
                 guard.recent_hits.push_front(hit.clone());
                 new_hits.push(hit);
             }
+
+            // Evaluate Sigma v2 correlations triggered by any base rule hit on this event
+            for base_rule_id in &fired_base_rules_for_event {
+                for corr_id in &enabled_corr_ids {
+                    let corr_meta = match guard.rules.get(corr_id) {
+                        Some(CompiledRuleEntry::Correlation(c))
+                            if c.rules.iter().any(|r| r == base_rule_id) =>
+                        {
+                            (
+                                c.kind,
+                                c.rules.clone(),
+                                c.group_by.clone(),
+                                c.timespan_secs,
+                                c.condition.clone(),
+                            )
+                        }
+                        _ => continue,
+                    };
+                    let (kind, req_rules, group_by, timespan_secs, condition) = corr_meta;
+                    let group_key = build_group_key(&group_by, &norm_event);
+                    let window = guard.push_corr_event(
+                        corr_id,
+                        &group_key,
+                        ev_epoch,
+                        base_rule_id,
+                        &ev_key,
+                        timespan_secs,
+                    );
+
+                    let triggered = match kind {
+                        CorrelationKind::EventCount => {
+                            condition.matches_count(window.len() as u64)
+                        }
+                        CorrelationKind::Temporal => req_rules
+                            .iter()
+                            .all(|req| window.iter().any(|(_, rid, _)| rid == req)),
+                        CorrelationKind::TemporalOrdered => {
+                            check_temporal_ordered_subsequence(&req_rules, &window)
+                        }
+                    };
+                    if !triggered {
+                        continue;
+                    }
+
+                    let corr_dedup_key = format!(
+                        "{group_key}|{}|{ev_key}",
+                        ev_epoch / (timespan_secs.max(1) as i64)
+                    );
+                    if !guard.remember_hit(corr_id, &corr_dedup_key) {
+                        continue;
+                    }
+
+                    let (c_id, c_title, c_level, c_mitre) = {
+                        let Some(CompiledRuleEntry::Correlation(c)) = guard.rules.get_mut(corr_id)
+                        else {
+                            continue;
+                        };
+                        c.hits += 1;
+                        (
+                            c.id.clone(),
+                            c.title.clone(),
+                            c.level.clone(),
+                            c.mitre.clone(),
+                        )
+                    };
+                    guard.total_hits += 1;
+
+                    let hit_digest = &sha256_hex(&format!("{c_id}|{corr_dedup_key}"))[..12];
+                    let hit_id = format!("sigcorr_{hit_digest}");
+                    let now = utc_now_iso();
+                    let summary = format!(
+                        "[{} · {}] {} (group={}, events={}/{timespan_secs}s)",
+                        c_level.to_ascii_uppercase(),
+                        kind.as_str(),
+                        c_title,
+                        group_key,
+                        window.len(),
+                    );
+                    let corr_hit = SigmaHit {
+                        id: hit_id.clone(),
+                        hit_id,
+                        rule_id: c_id,
+                        rule_title: c_title,
+                        level: c_level.clone(),
+                        severity: level_to_severity(&c_level).to_string(),
+                        mitre: c_mitre,
+                        ts: now,
+                        timestamp: ev_ts.clone(),
+                        source_type: format!("correlation:{}", kind.as_str()),
+                        summary,
+                        pid,
+                        process_name: if proc_label.is_empty() {
+                            None
+                        } else {
+                            Some(proc_label.clone())
+                        },
+                        event_id: Some(ev_key.clone()),
+                        details: serde_json::json!({
+                            "correlation_type": kind.as_str(),
+                            "group_key": group_key,
+                            "timespan_secs": timespan_secs,
+                            "window_events": window.len(),
+                            "matched_rules": req_rules,
+                        }),
+                    };
+                    if guard.recent_hits.len() >= MAX_RECENT_HITS {
+                        guard.recent_hits.pop_back();
+                    }
+                    guard.recent_hits.push_front(corr_hit.clone());
+                    new_hits.push(corr_hit);
+                }
+            }
         }
 
         new_hits
     }
 
-    /// Compile, register, and optionally persist a custom Sigma YAML rule.
+    /// Compile, register, and optionally persist a custom Sigma v1 detection or v2 correlation rule.
     pub fn add_rule_yaml(&self, yaml_content: &str) -> Result<SigmaRuleSummary, String> {
         let text = yaml_content.trim();
         if text.is_empty() {
             return Err("Sigma YAML content cannot be empty".to_string());
+        }
+        if text.len() > MAX_SIGMA_YAML_BYTES {
+            return Err(format!(
+                "Sigma YAML payload ({} bytes) exceeds {} byte limit",
+                text.len(),
+                MAX_SIGMA_YAML_BYTES
+            ));
         }
 
         let mut docs = Vec::new();
@@ -1513,20 +2286,38 @@ impl LiveSigmaEngine {
             return Err("No Sigma rule document found in YAML payload".to_string());
         }
 
-        let mut compiled_list = Vec::with_capacity(docs.len());
-        for doc in &docs {
-            compiled_list.push(compile_sigma_doc(doc)?);
-        }
-
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| "Sigma engine lock poisoned".to_string())?;
 
+        let mut known_base_ids: HashSet<String> = guard
+            .rules
+            .iter()
+            .filter(|(_, entry)| matches!(entry, CompiledRuleEntry::Detection(_)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut compiled_list = Vec::with_capacity(docs.len());
+
+        // First compile detection docs in payload, then correlation docs (referencing detection rules only)
+        for doc in &docs {
+            if !is_correlation_doc(doc) {
+                let compiled = compile_sigma_doc(doc)?;
+                known_base_ids.insert(compiled.id.clone());
+                compiled_list.push(CompiledRuleEntry::Detection(compiled));
+            }
+        }
+        for doc in &docs {
+            if is_correlation_doc(doc) {
+                let corr = compile_correlation_doc(doc, &known_base_ids)?;
+                compiled_list.push(CompiledRuleEntry::Correlation(corr));
+            }
+        }
+
         let mut last_summary = None;
         for mut compiled in compiled_list {
-            if let Some(prev) = guard.rules.get(&compiled.id) {
-                compiled.hits = prev.hits;
+            if let Some(prev) = guard.rules.get(compiled.id()) {
+                compiled.set_hits(prev.hits());
             }
             let summary = compiled.to_summary();
             guard.insert_rule(compiled, true);
@@ -1561,7 +2352,8 @@ impl LiveSigmaEngine {
             .rules
             .get_mut(rule_id)
             .ok_or_else(|| format!("Sigma rule not found: {rule_id}"))?;
-        rule.enabled = !rule.enabled;
+        let next = !rule.enabled();
+        rule.set_enabled(next);
         Ok(rule.to_summary())
     }
 
@@ -1595,12 +2387,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn loads_all_20_bundled_sigma_rules() {
+    fn loads_all_20_bundled_sigma_rules_and_v2_correlations() {
         let engine = LiveSigmaEngine::new(None);
         let st = engine.status();
-        assert_eq!(st.rules_loaded, 20, "expected all 20 bundled Sigma rules");
+        assert_eq!(st.rules_loaded, 24, "expected 20 core + 4 v2 correlation Sigma rules");
         assert_eq!(st.rules[0].id, "tracebox-sigma-001");
         assert_eq!(st.rules[19].id, "tracebox-sigma-020");
+        assert_eq!(st.rules[20].id, "tracebox-sigma-v2-001");
+        assert_eq!(st.rules[20].rule_type, "correlation");
     }
 
     #[test]
@@ -1657,7 +2451,7 @@ mod tests {
             &[json!({
                 "id": "ev_sacl_4663",
                 "event_id": 4663,
-                "object_name": "C:\\Users\\V\\Documents\\Tracebox-Canary\\client_secrets.csv",
+                "object_name": "C:\\Users\\Analyst\\Documents\\Tracebox-Canary\\client_secrets.csv",
                 "process_name": "C:\\Windows\\System32\\powershell.exe",
                 "pid": 5200
             })],
@@ -1709,7 +2503,7 @@ mod tests {
             &[json!({
                 "id": "ev_sacl_4663",
                 "event_id": 4663,
-                "object_name": "C:\\Users\\V\\Documents\\Tracebox-Canary\\client_secrets.csv"
+                "object_name": "C:\\Users\\Analyst\\Documents\\Tracebox-Canary\\client_secrets.csv"
             })],
             "security",
         );
@@ -1723,7 +2517,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let engine = LiveSigmaEngine::new(Some(&tmp_dir));
-        assert_eq!(engine.status().rules_loaded, 20);
+        assert_eq!(engine.status().rules_loaded, 24);
 
         let custom_yaml = r#"
 title: Custom Curl Exfil Probe
@@ -1752,7 +2546,7 @@ detection:
             .expect("custom Sigma YAML should compile");
         assert_eq!(added.id, "custom-curl-exfil-test");
         assert_eq!(added.mitre, vec!["T1041".to_string()]);
-        assert_eq!(engine.status().rules_loaded, 21);
+        assert_eq!(engine.status().rules_loaded, 25);
 
         let hits = engine.evaluate_events(
             &[json!({
@@ -1793,5 +2587,171 @@ detection:
         assert!(toggled_on.enabled);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn sigma_v2_correlations_fire_for_event_count_and_temporal_ordered() {
+        let engine = LiveSigmaEngine::new(None);
+        let t0 = chrono::Utc::now();
+
+        // 1. event_count >= 3 within 60s for tracebox-sigma-018
+        let mut fired_count_corr = false;
+        for i in 0..3 {
+            let ts = (t0 + chrono::Duration::seconds(i * 5)).to_rfc3339();
+            let hits = engine.evaluate_events(
+                &[json!({
+                    "id": format!("disc_{i}"),
+                    "timestamp": ts,
+                    "event_id": 1,
+                    "image": "C:\\Windows\\System32\\whoami.exe",
+                    "command_line": "whoami.exe /all"
+                })],
+                "sysmon",
+            );
+            if hits.iter().any(|h| h.rule_id == "tracebox-sigma-v2-001") {
+                fired_count_corr = true;
+            }
+        }
+        assert!(fired_count_corr, "tracebox-sigma-v2-001 event_count correlation should fire");
+
+        // 2. temporal_ordered: tracebox-sigma-018 then tracebox-sigma-014
+        let _ = engine.evaluate_events(
+            &[json!({
+                "id": "ord_1",
+                "timestamp": (t0 + chrono::Duration::seconds(1)).to_rfc3339(),
+                "event_id": 1,
+                "image": "C:\\Windows\\System32\\cmd.exe",
+                "process_name": "whoami.exe",
+                "command_line": "whoami.exe /groups"
+            })],
+            "sysmon",
+        );
+        let hits2 = engine.evaluate_events(
+            &[json!({
+                "id": "ord_2",
+                "timestamp": (t0 + chrono::Duration::seconds(10)).to_rfc3339(),
+                "event_id": 11,
+                "process_name": "whoami.exe",
+                "target_filename": "C:\\Users\\Public\\staging.zip"
+            })],
+            "sysmon",
+        );
+        assert!(
+            hits2.iter().any(|h| h.rule_id == "tracebox-sigma-v2-002"),
+            "tracebox-sigma-v2-002 temporal_ordered should fire"
+        );
+
+        // 3. Reject invalid correlation rules
+        assert!(engine.add_rule_yaml("title: Bad\ncorrelation:\n  type: invalid\n  rules:\n    - tracebox-sigma-001\n  timespan: 60s\n").is_err());
+        assert!(engine.add_rule_yaml("title: NoTs\ncorrelation:\n  type: event_count\n  rules:\n    - tracebox-sigma-001\n  condition:\n    gte: 2\n").is_err());
+        assert!(engine.add_rule_yaml("title: ZeroTs\ncorrelation:\n  type: event_count\n  rules:\n    - tracebox-sigma-001\n  timespan: 0s\n  condition:\n    gte: 2\n").is_err());
+        assert!(engine.add_rule_yaml("title: UnknownRef\ncorrelation:\n  type: event_count\n  rules:\n    - does-not-exist\n  timespan: 60s\n  condition:\n    gte: 2\n").is_err());
+        assert!(engine.add_rule_yaml("title: BadGroup\ncorrelation:\n  type: event_count\n  rules:\n    - tracebox-sigma-001\n  group-by: 123\n  timespan: 60s\n  condition:\n    gte: 2\n").is_err());
+        assert!(engine.add_rule_yaml("title: ZeroThresh\ncorrelation:\n  type: event_count\n  rules:\n    - tracebox-sigma-001\n  timespan: 60s\n  condition:\n    gte: 0\n").is_err());
+    }
+
+    #[test]
+    fn t5_temporal_ordered_out_of_order_timestamps_fires() {
+        let engine = LiveSigmaEngine::new(None);
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-11-30T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        // Step 2 (archive staging at +60s) arrives BEFORE Step 1 (whoami recon at +10s)
+        let hits_first = engine.evaluate_events(
+            &[json!({
+                "id": "ooo_staging",
+                "timestamp": (t0 + chrono::Duration::seconds(60)).to_rfc3339(),
+                "event_id": 11,
+                "process_name": "whoami.exe",
+                "target_filename": "C:\\Users\\Public\\ooo_staging.zip"
+            })],
+            "sysmon",
+        );
+        assert!(
+            !hits_first.iter().any(|h| h.rule_id == "tracebox-sigma-v2-002"),
+            "cannot fire temporal_ordered before recon step arrives"
+        );
+
+        let hits_second = engine.evaluate_events(
+            &[json!({
+                "id": "ooo_recon",
+                "timestamp": (t0 + chrono::Duration::seconds(10)).to_rfc3339(),
+                "event_id": 1,
+                "image": "C:\\Windows\\System32\\whoami.exe",
+                "process_name": "whoami.exe",
+                "command_line": "whoami.exe /all"
+            })],
+            "sysmon",
+        );
+        assert!(
+            hits_second.iter().any(|h| h.rule_id == "tracebox-sigma-v2-002"),
+            "out-of-order earlier recon event must sort by ts_epoch and trigger tracebox-sigma-v2-002"
+        );
+    }
+
+    #[test]
+    fn t5_rejects_empty_all_and_unsupported_modifiers_and_chained_corr() {
+        let engine = LiveSigmaEngine::new(None);
+
+        let empty_all = "title: EmptyAll\nlogsource:\n  category: process_creation\n  product: windows\ndetection:\n  sel:\n    Image|contains|all: []\n  condition: sel\n";
+        assert!(engine.add_rule_yaml(empty_all).is_err(), "empty |all: [] must be rejected");
+
+        for bad_mod in ["base64", "base64offset", "windash"] {
+            let yml = format!(
+                "title: BadMod_{bad_mod}\nlogsource:\n  category: process_creation\n  product: windows\ndetection:\n  sel:\n    CommandLine|{bad_mod}: foo\n  condition: sel\n"
+            );
+            assert!(
+                engine.add_rule_yaml(&yml).is_err(),
+                "unsupported modifier |{bad_mod} must be rejected instead of no-op"
+            );
+        }
+
+        let chained_corr = "title: ChainedCorr\ncorrelation:\n  type: event_count\n  rules:\n    - tracebox-sigma-v2-001\n  timespan: 60s\n  condition:\n    gte: 2\n";
+        assert!(
+            engine.add_rule_yaml(chained_corr).is_err(),
+            "chained correlation-on-correlation rule must be rejected"
+        );
+    }
+
+    #[test]
+    fn t5_huge_timespan_does_not_wrap_negative_or_drop_events() {
+        let engine = LiveSigmaEngine::new(None);
+        let huge_corr = "id: t5-huge-ts-corr\ntitle: HugeTimespanCorr\nlevel: medium\ncorrelation:\n  type: event_count\n  rules:\n    - tracebox-sigma-018\n  group-by:\n    - process_name\n  timespan: 10000000000000000000s\n  condition:\n    gte: 2\n";
+        engine
+            .add_rule_yaml(huge_corr)
+            .expect("huge timespan rule should clamp cleanly to i64::MAX");
+
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-11-30T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut fired = false;
+        for i in 0..2 {
+            let hits = engine.evaluate_events(
+                &[json!({
+                    "id": format!("huge_ev_{i}"),
+                    "timestamp": (t0 + chrono::Duration::seconds(i * 10)).to_rfc3339(),
+                    "event_id": 1,
+                    "image": "C:\\Windows\\System32\\whoami.exe",
+                    "process_name": "whoami.exe",
+                    "command_line": "whoami.exe /all"
+                })],
+                "sysmon",
+            );
+            if hits.iter().any(|h| h.rule_id == "t5-huge-ts-corr") {
+                fired = true;
+            }
+        }
+        assert!(
+            fired,
+            "huge timespan correlation must not wrap negative or evict window events"
+        );
+
+        // Also directly verify push_corr_event handles u64::MAX without wrapping negative
+        let mut inner = engine.inner.lock().unwrap();
+        let w1 = inner.push_corr_event("direct_huge", "g", 1_764_000_000, "r1", "e1", u64::MAX);
+        assert_eq!(w1.len(), 1);
+        let w2 = inner.push_corr_event("direct_huge", "g", 1_764_000_010, "r1", "e2", u64::MAX);
+        assert_eq!(w2.len(), 2, "u64::MAX timespan must not evict events");
     }
 }

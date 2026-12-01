@@ -21,7 +21,13 @@ import {
   Sparkles,
   Terminal,
 } from 'lucide-react'
-import type { LiveProcess, MemoryScanResult, SubjectType, YaraXScanResult } from '../types'
+import type {
+  LiveProcess,
+  MemoryScanResult,
+  ProcessIntegrityVerdict,
+  SubjectType,
+  YaraXScanResult,
+} from '../types'
 import {
   copyText,
   formatNumRate,
@@ -36,7 +42,10 @@ interface RuntimeEdrTabProps {
   total: number
   loading: boolean
   busyPid: number | null
+  processIntegrity?: ProcessIntegrityVerdict[]
+  loadingIntegrity?: boolean
   onRefresh: () => Promise<void>
+  onRefreshIntegrity?: () => Promise<void>
   onSuspendPid: (pid: number) => Promise<void>
   onResumePid: (pid: number) => Promise<void>
   onKillPid: (pid: number) => Promise<void>
@@ -98,7 +107,10 @@ export function RuntimeEdrTab({
   total,
   loading,
   busyPid,
+  processIntegrity = [],
+  loadingIntegrity = false,
   onRefresh,
+  onRefreshIntegrity,
   onSuspendPid,
   onResumePid,
   onKillPid,
@@ -106,6 +118,20 @@ export function RuntimeEdrTab({
   onScanYaraXPid,
   onInvestigate,
 }: RuntimeEdrTabProps) {
+  const integrityByPid = useMemo(() => {
+    const map = new Map<number, ProcessIntegrityVerdict>()
+    for (const v of processIntegrity) {
+      map.set(v.pid, v)
+    }
+    return map
+  }, [processIntegrity])
+
+  const integrityStats = useMemo(() => {
+    const trusted = processIntegrity.filter((v) => v.trusted).length
+    const untrusted = processIntegrity.filter((v) => !v.trusted).length
+    const cdpCount = processIntegrity.filter((v) => v.cdp_flags_detected.length > 0).length
+    return { total: processIntegrity.length, trusted, untrusted, cdpCount }
+  }, [processIntegrity])
   const [search, setSearch] = useState('')
   const [onlyNetworked, setOnlyNetworked] = useState(false)
   const [onlyRisky, setOnlyRisky] = useState(false)
@@ -273,6 +299,47 @@ export function RuntimeEdrTab({
             dot={summary.suspended > 0 ? 'warn' : 'nominal'}
           />
         </div>
+
+        {/* v2.0 Wave 1: Trusted-Owner Process Integrity Gate Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E222A] bg-[#0E1014] px-4 py-2 font-mono text-[10px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <ShieldCheck className="h-3.5 w-3.5 text-[#6FB38E]" />
+            <span className="font-semibold tracking-wider text-zinc-300 uppercase">
+              Trusted-Owner Integrity Gate:
+            </span>
+            <span className="rounded border border-[#24382E] bg-[#141A17] px-1.5 py-0.5 text-[#6FB38E] tabular-nums">
+              {integrityStats.trusted} TRUSTED
+            </span>
+            <span
+              className={`rounded border px-1.5 py-0.5 tabular-nums ${
+                integrityStats.untrusted > 0
+                  ? 'border-[#3D311E] bg-[#1C1812] text-[#D4A24C]'
+                  : 'border-[#272C35] bg-[#14171D] text-zinc-400'
+              }`}
+            >
+              {integrityStats.untrusted} UNTRUSTED
+            </span>
+            {integrityStats.cdpCount > 0 && (
+              <span className="rounded border border-[#442328] bg-[#1E1416] px-1.5 py-0.5 font-semibold text-[#E06464] tabular-nums">
+                {integrityStats.cdpCount} CDP REMOTE DEBUG
+              </span>
+            )}
+            <span className="text-zinc-500">
+              CANONICAL PATH · PEB IMAGEBASE · AUTHENTICODE · THREAD START-ADDR · CDP FLAGS
+            </span>
+          </div>
+          {onRefreshIntegrity && (
+            <button
+              type="button"
+              disabled={loadingIntegrity}
+              onClick={() => void onRefreshIntegrity()}
+              className="flex items-center gap-1 rounded border border-[#2B303A] bg-[#181C23] px-2 py-0.5 text-[9.5px] text-zinc-300 hover:bg-[#222731] disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`h-2.5 w-2.5 ${loadingIntegrity ? 'animate-spin' : ''}`} />
+              <span>VERIFY INTEGRITY ({integrityStats.total})</span>
+            </button>
+          )}
+        </div>
       </section>
 
       {/* Searchable, Sortable High-Density Process Table */}
@@ -355,6 +422,7 @@ export function RuntimeEdrTab({
                     <ProcessRow
                       key={proc.pid}
                       proc={proc}
+                      integrity={integrityByPid.get(proc.pid) ?? null}
                       isSuspended={isSuspended}
                       isBusy={isBusy}
                       isExpanded={isExpanded}
@@ -399,6 +467,7 @@ export function RuntimeEdrTab({
 
 function ProcessRow({
   proc,
+  integrity,
   isSuspended,
   isBusy,
   isExpanded,
@@ -420,6 +489,7 @@ function ProcessRow({
   onInvestigate,
 }: {
   proc: LiveProcess
+  integrity: ProcessIntegrityVerdict | null
   isSuspended: boolean
   isBusy: boolean
   isExpanded: boolean
@@ -523,6 +593,27 @@ function ProcessRow({
                 {yaraScanResult.matches.length > 0
                   ? `YARA:${yaraScanResult.matches.length}`
                   : 'YARA OK'}
+              </span>
+            )}
+            {integrity && (
+              <span
+                title={
+                  integrity.trusted
+                    ? `Trusted-Owner Gate: verified (${integrity.signer_cn})`
+                    : `Integrity Gate: ${integrity.failure_reasons.join('; ') || 'untrusted'}`
+                }
+                className={`rounded border px-1 py-0.2 text-[8.5px] font-semibold ${
+                  integrity.trusted
+                    ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                    : 'border-[#3D311E] bg-[#1C1812] text-[#D4A24C]'
+                }`}
+              >
+                {integrity.trusted ? 'TRUSTED' : 'UNTRUSTED'}
+              </span>
+            )}
+            {integrity && integrity.cdp_flags_detected.length > 0 && (
+              <span className="rounded border border-[#442328] bg-[#1E1416] px-1 py-0.2 text-[8.5px] font-semibold text-[#E06464]">
+                CDP
               </span>
             )}
           </div>
@@ -826,6 +917,34 @@ function ProcessRow({
                       <span className="text-[#6FB38E]">No anomalous heuristics triggered</span>
                     )}
                   </div>
+                  {integrity && (
+                    <div className="mt-1.5 border-t border-[#1D2027] pt-1.5 text-[10px] space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-zinc-500">Integrity Gate:</span>
+                        <span className={integrity.trusted ? 'text-[#6FB38E]' : 'text-[#D4A24C]'}>
+                          {integrity.trusted ? 'TRUSTED' : 'UNTRUSTED'} ({integrity.signer_cn})
+                        </span>
+                        <span className="text-zinc-500">
+                          · PEB Base: {integrity.peb_image_base_ok ? 'OK' : 'MISMATCH'} · Canon Path:{' '}
+                          {integrity.canonical_path_ok ? 'OK' : 'UNEXPECTED'} · Unbacked Threads:{' '}
+                          {integrity.unbacked_thread_count}
+                        </span>
+                      </div>
+                      {integrity.cdp_flags_detected.length > 0 && (
+                        <div className="text-[#E06464]">
+                          CDP Flags: {integrity.cdp_flags_detected.join(', ')}
+                          {integrity.cdp_loopback_ports.length > 0
+                            ? ` (ports ${integrity.cdp_loopback_ports.join(', ')})`
+                            : ''}
+                        </div>
+                      )}
+                      {integrity.failure_reasons.length > 0 && (
+                        <div className="text-[#D4A24C]">
+                          Reasons: {integrity.failure_reasons.join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

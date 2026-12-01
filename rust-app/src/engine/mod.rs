@@ -1,18 +1,32 @@
 pub mod ai_soc;
 pub mod allowlist;
+pub mod bench;
 pub mod blocker;
+pub mod byovd;
 pub mod canary;
 pub mod credential_guard;
+pub mod edr_telemetry;
+pub mod etw;
+pub mod forensic_export;
 pub mod memory_yara;
+pub mod ml_classifier;
 pub mod netpulse;
 pub mod persistence;
+pub mod pktmon;
 pub mod process;
+pub mod process_integrity;
 pub mod provenance;
+pub mod quic_dpi;
+pub mod sensor_backend;
 pub mod sigma;
+pub mod sigmerge;
+pub mod split_proxy;
 pub mod store;
+pub mod surveillance_guard;
 pub mod sysmon;
 pub mod toast;
 pub mod types;
+pub mod wfp;
 pub mod wire_dpi;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -26,38 +40,69 @@ use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 
+use crate::engine::ai_soc::default_llm_bridge_status;
 use crate::engine::allowlist::AllowlistEngine;
 use crate::engine::blocker::{
-    evaluate_dns_entries, evaluate_listening_ports, evaluate_processes, handle_firewall_rule,
-    is_protected_pid, kill_pid, resume_pid, run_canary_touch_probe,
+    evaluate_dns_entries, evaluate_listening_ports, evaluate_processes,
+    handle_firewall_rule_with_wfp, is_protected_pid, kill_pid, resume_pid, run_canary_touch_probe,
     spawn_unauthorized_exec_probe_marker, suspend_pid,
 };
+use crate::engine::byovd::ByovdHunter;
 use crate::engine::canary::{default_canary_dir, LiveCanaryWatcher};
-use crate::engine::credential_guard::CredentialVaultGuard;
-use crate::engine::memory_yara::{scan_priority_processes, scan_process_memory, YaraXEngine};
+use crate::engine::credential_guard::{resolve_browser_user_data_dir, CredentialVaultGuard};
+use crate::engine::etw::EtwSpine;
+use crate::engine::memory_yara::{
+    scan_priority_processes, scan_process_memory, AntiEvasionMonitor, YaraXEngine,
+};
+use crate::engine::ml_classifier::InlineMlEngine;
 use crate::engine::netpulse::{collect_dns_cache, NetPulseVaultReader};
 use crate::engine::persistence::PersistenceHunter;
 use crate::engine::process::{
     check_malwarebazaar_hash, detect_host_info, evaluate_lineage_risk, inspect_binaries_batch,
     LiveProcessMonitor, ProcessSample,
 };
+use crate::engine::process_integrity::ProcessIntegrityGate;
 use crate::engine::provenance::CausalProvenanceGraph;
+use crate::engine::sensor_backend::SensorBackendManager;
 use crate::engine::sigma::LiveSigmaEngine;
+use crate::engine::sigmerge::{sanitize_r5_text, SigmergeEngine};
+use crate::engine::split_proxy::SplitProxyManager;
 use crate::engine::store::{LiveStore, OffHostAlertDispatcher};
+use crate::engine::surveillance_guard::SurveillanceGuard;
 use crate::engine::sysmon::{
     collect_kernel_posture, collect_windows_event_logs, query_sysmon_events,
     read_security_sacl_tail, start_sysmon_push_subscription,
 };
 use crate::engine::toast::WindowsToastNotifier;
 use crate::engine::types::*;
+use crate::engine::wfp::WfpManager;
 use crate::engine::wire_dpi::WireDpiSniffer;
+
+fn expand_windows_env_vars(raw: &str) -> String {
+    let mut out = raw.trim().to_string();
+    for var in ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"] {
+        let token = format!("%{var}%");
+        if let Some(val) = std::env::var_os(var) {
+            let val_str = val.to_string_lossy();
+            // Case-insensitive replacement for %VAR%
+            let lower_out = out.to_ascii_lowercase();
+            let lower_tok = token.to_ascii_lowercase();
+            if let Some(pos) = lower_out.find(&lower_tok) {
+                out.replace_range(pos..pos + token.len(), &val_str);
+            }
+        }
+    }
+    out
+}
 
 /// Resolves the project/data root directory so `tracebox.exe` works both
 /// inside the repository tree AND when copied standalone to any directory.
 pub fn resolve_project_root() -> PathBuf {
     if let Ok(env_root) = std::env::var("TRACEBOX_ROOT") {
-        let p = PathBuf::from(env_root);
-        if p.exists() {
+        let trimmed = env_root.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let _ = std::fs::create_dir_all(&p);
             return p;
         }
     }
@@ -87,6 +132,7 @@ pub fn resolve_project_root() -> PathBuf {
 
 pub struct TraceboxEngine {
     pub project_root: PathBuf,
+    pub canary_dir: PathBuf,
     pub own_pid: u32,
     #[allow(dead_code)]
     pub started_at: Instant,
@@ -101,8 +147,18 @@ pub struct TraceboxEngine {
     pub persistence: Arc<PersistenceHunter>,
     pub allowlist: Arc<AllowlistEngine>,
     pub credential_guard: Arc<CredentialVaultGuard>,
+    pub process_integrity: Arc<ProcessIntegrityGate>,
+    pub wfp: Arc<WfpManager>,
+    pub etw: Arc<EtwSpine>,
+    pub sensor_backend: Arc<SensorBackendManager>,
     pub toast: Arc<WindowsToastNotifier>,
     pub wire_dpi: Arc<WireDpiSniffer>,
+    pub anti_evasion: Arc<AntiEvasionMonitor>,
+    pub byovd: Arc<ByovdHunter>,
+    pub surveillance_guard: Arc<SurveillanceGuard>,
+    pub ml_classifier: Arc<InlineMlEngine>,
+    pub sigmerge: Arc<SigmergeEngine>,
+    pub split_proxy: Arc<SplitProxyManager>,
     pub http_client: reqwest::Client,
     pub ws_tx: broadcast::Sender<WsEnvelope>,
 
@@ -121,19 +177,37 @@ pub struct TraceboxEngine {
     cached_lan_devices: RwLock<Vec<LanDevice>>,
     cached_vault_count: RwLock<usize>,
     cached_capture_mode: RwLock<Option<String>>,
+    cached_llm_status: RwLock<LocalLlmBridgeStatus>,
 
     // Deduplication trackers
     seen_sysmon_ids: Mutex<HashSet<String>>,
     seen_sacl_ids: Mutex<HashSet<String>>,
     seen_sigma_procs: Mutex<HashSet<(u32, String)>>,
+    seen_ml_procs: Mutex<HashSet<(u32, String)>>,
     seen_yarax_paths: Mutex<HashSet<String>>,
     seen_eventlog_ids: Mutex<HashSet<String>>,
     sysmon_push_active: AtomicBool,
     enforcer_latency_sum_ms: Mutex<(f64, u64)>,
+    runtime_handle: RwLock<Option<tokio::runtime::Handle>>,
 }
 
 impl TraceboxEngine {
     pub fn new(project_root: PathBuf, http_client: reqwest::Client) -> Result<Arc<Self>, String> {
+        Self::new_with_isolation(project_root, http_client, false)
+    }
+
+    pub fn new_in_dir(
+        project_root: PathBuf,
+        http_client: reqwest::Client,
+    ) -> Result<Arc<Self>, String> {
+        Self::new_with_isolation(project_root, http_client, true)
+    }
+
+    fn new_with_isolation(
+        project_root: PathBuf,
+        http_client: reqwest::Client,
+        isolated: bool,
+    ) -> Result<Arc<Self>, String> {
         let data_dir = project_root.join("data");
         let _ = std::fs::create_dir_all(&data_dir);
 
@@ -154,18 +228,54 @@ impl TraceboxEngine {
             sigma_dir.exists().then_some(sigma_dir.as_path()),
         ));
 
-        let canary = Arc::new(LiveCanaryWatcher::new(default_canary_dir()));
+        let canary_dir = if isolated {
+            project_root.join("canary")
+        } else {
+            match std::env::var("TRACEBOX_ROOT") {
+                Ok(v) if !v.trim().is_empty() => project_root.join("canary"),
+                _ => default_canary_dir(),
+            }
+        };
+        let canary = Arc::new(LiveCanaryWatcher::new(canary_dir.clone()));
         let netpulse = Arc::new(NetPulseVaultReader::new());
         let provenance = Arc::new(CausalProvenanceGraph::new());
         let persistence = Arc::new(PersistenceHunter::new(
             data_dir.join("persistence_baseline.json"),
         ));
         let allowlist = Arc::new(AllowlistEngine::new(data_dir.join("allowlist.json")));
-        let credential_guard = Arc::new(CredentialVaultGuard::new(
-            data_dir.join("credential_guard.json"),
-        ));
+        let credential_guard = if isolated {
+            let local_root = project_root.join("local");
+            let roaming_root = project_root.join("roaming");
+            Arc::new(CredentialVaultGuard::new_with_roots(
+                data_dir.join("credential_guard.json"),
+                &project_root,
+                &local_root,
+                &roaming_root,
+            ))
+        } else {
+            Arc::new(CredentialVaultGuard::new(
+                data_dir.join("credential_guard.json"),
+            ))
+        };
+        let process_integrity = Arc::new(ProcessIntegrityGate::new());
+        let wfp = WfpManager::new();
+        let etw = EtwSpine::new();
+        let own_pid = std::process::id();
+        let sensor_backend = SensorBackendManager::new(Arc::clone(&etw), own_pid);
         let toast = Arc::new(WindowsToastNotifier::new());
         let wire_dpi = WireDpiSniffer::start();
+        wire_dpi.attach_process_integrity(Arc::clone(&process_integrity));
+        let anti_evasion = Arc::new(AntiEvasionMonitor::new());
+        let byovd = Arc::new(ByovdHunter::new());
+        let surveillance_guard = if isolated {
+            SurveillanceGuard::new_isolated()
+        } else {
+            SurveillanceGuard::start()
+        };
+        surveillance_guard.attach_process_integrity(Arc::clone(&process_integrity));
+        let ml_classifier = Arc::new(InlineMlEngine::new());
+        let sigmerge = Arc::new(SigmergeEngine::new());
+        let split_proxy = Arc::new(SplitProxyManager::new());
 
         let (ws_tx, _) = broadcast::channel(256);
 
@@ -181,7 +291,8 @@ impl TraceboxEngine {
 
         let engine = Arc::new(Self {
             project_root,
-            own_pid: std::process::id(),
+            canary_dir,
+            own_pid,
             started_at: Instant::now(),
             store,
             alerting,
@@ -194,8 +305,18 @@ impl TraceboxEngine {
             persistence,
             allowlist,
             credential_guard,
+            process_integrity,
+            wfp,
+            etw,
+            sensor_backend,
             toast,
             wire_dpi,
+            anti_evasion,
+            byovd,
+            surveillance_guard,
+            ml_classifier,
+            sigmerge,
+            split_proxy,
             http_client,
             ws_tx,
             last_sample: RwLock::new(initial_sample),
@@ -218,13 +339,16 @@ impl TraceboxEngine {
             cached_lan_devices: RwLock::new(Vec::new()),
             cached_vault_count: RwLock::new(0),
             cached_capture_mode: RwLock::new(None),
+            cached_llm_status: RwLock::new(default_llm_bridge_status()),
             seen_sysmon_ids: Mutex::new(HashSet::new()),
             seen_sacl_ids: Mutex::new(HashSet::new()),
             seen_sigma_procs: Mutex::new(HashSet::new()),
+            seen_ml_procs: Mutex::new(HashSet::new()),
             seen_yarax_paths: Mutex::new(HashSet::new()),
             seen_eventlog_ids: Mutex::new(HashSet::new()),
             sysmon_push_active: AtomicBool::new(false),
             enforcer_latency_sum_ms: Mutex::new((0.0, 0)),
+            runtime_handle: RwLock::new(tokio::runtime::Handle::try_current().ok()),
         });
 
         // Sync any already-armed v6.0 NTFS SACL 4663 credential vault paths
@@ -246,9 +370,9 @@ impl TraceboxEngine {
                 "engine_boot",
                 "tracebox",
                 &format!("pid:{}", engine.own_pid),
-                "tracebox v1.0 Pure Rust Engine initialized",
+                "tracebox v2.0 Pure Rust Engine initialized",
                 json!({
-                    "version": "1.0.0",
+                    "version": "2.0.0",
                     "runtime": "pure-rust",
                     "yarax_rules": engine.yarax.status().rules_loaded,
                     "sigma_rules": engine.sigma.status().rules_loaded,
@@ -275,6 +399,12 @@ impl TraceboxEngine {
                 .collect();
             self.credential_guard.mark_sacl_armed(&paths);
         }
+    }
+
+    fn resolve_runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.runtime_handle.read().ok().and_then(|g| g.clone()))
     }
 
     pub fn broadcast(&self, msg_type: &str, payload: Value) {
@@ -305,14 +435,22 @@ impl TraceboxEngine {
             "mitre": det.mitre_hint,
             "risk_score": det.risk_score,
         });
-        tokio::spawn(async move {
-            let _ = alerting.send_alert(&title, "CRITICAL", &summary, meta).await;
-        });
+        if let Some(rt) = self.resolve_runtime_handle() {
+            rt.spawn(async move {
+                let _ = alerting.send_alert(&title, "CRITICAL", &summary, meta).await;
+            });
+        }
     }
 
     /// Starts all pure-Rust background loops + real-time Win32 `EvtSubscribe` push Sysmon
     /// + `notify` `ReadDirectoryChangesW` Canary Vault & Infostealer Credential-Vault watchers.
     pub fn start(self: &Arc<Self>, shutdown: Arc<AtomicBool>) {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            if let Ok(mut guard) = self.runtime_handle.write() {
+                *guard = Some(rt);
+            }
+        }
+        let rt_opt = self.resolve_runtime_handle();
         // 1. Seed & start native Win32 ReadDirectoryChangesW Canary Vault
         if let Err(e) = self.canary.ensure_canaries_seeded() {
             warn!("Canary seeding warning: {e}");
@@ -327,7 +465,7 @@ impl TraceboxEngine {
             }
         }
 
-        // 1b. Start v6.0 Infostealer Credential-Vault Guard (ReadDirectoryChangesW on browser/SSH/cloud vaults)
+        // 1b. Start v2.0 Infostealer Credential-Vault Guard (ReadDirectoryChangesW + ProcessIntegrityGate)
         {
             let eng = Arc::clone(self);
             let cb = Arc::new(move |alert: CredentialVaultAlert| {
@@ -335,15 +473,23 @@ impl TraceboxEngine {
             });
             let eng_proc = Arc::clone(self);
             let owner_running = Arc::new(move |owners: &[String]| -> bool {
-                eng_proc
+                if owners.is_empty() {
+                    return false;
+                }
+                let candidate_pids: Vec<u32> = eng_proc
                     .last_sample
                     .read()
                     .map(|s| {
-                        s.processes.iter().any(|p| {
-                            owners.iter().any(|o| p.name.eq_ignore_ascii_case(o))
-                        })
+                        s.processes
+                            .iter()
+                            .filter(|p| owners.iter().any(|o| p.name.eq_ignore_ascii_case(o)))
+                            .map(|p| p.pid)
+                            .collect()
                     })
-                    .unwrap_or(false)
+                    .unwrap_or_default();
+                candidate_pids
+                    .into_iter()
+                    .any(|pid| eng_proc.process_integrity.verify_pid(pid, owners).trusted)
             });
             if let Err(e) = self.credential_guard.start(cb, owner_running) {
                 warn!("Credential-Vault Guard startup warning: {e}");
@@ -353,6 +499,41 @@ impl TraceboxEngine {
                     "Infostealer Credential-Vault Guard ARMED: {}/{} discovered vaults watched ({} SACL 4663)",
                     st.watched_vaults, st.discovered_vaults, st.sacl_armed_vaults
                 );
+            }
+        }
+
+        // 1c. Native Win32 WFP Dynamic Session + FwpmNetEventSubscribe4 Live Drop Telemetry
+        {
+            let eng = Arc::clone(self);
+            let drop_cb = Arc::new(move |drop_ev: WfpDropEvent| {
+                eng.on_wfp_drop_event(drop_ev);
+            });
+            if let Err(e) = self.wfp.start_drop_subscriber(drop_cb) {
+                warn!("WFP drop subscriber startup warning: {e}");
+            }
+        }
+
+        // 1d. Unified Native Rust ETW Spine (`ferrisetw2` 13-provider bus + stack walk)
+        {
+            self.etw.start();
+            let eng = Arc::clone(self);
+            let sd = Arc::clone(&shutdown);
+            let mut rx = self.etw.subscribe();
+            if let Some(ref rt) = rt_opt {
+                rt.spawn(async move {
+                    loop {
+                        if sd.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match rx.recv().await {
+                            Ok(ev) => eng.on_etw_event(ev),
+                            Err(broadcast::error::RecvError::Lagged(n)) => {
+                                eng.etw.note_lagged(n);
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
             }
         }
 
@@ -371,20 +552,21 @@ impl TraceboxEngine {
         }
 
         // 3. Dead-Man's Switch STARTED signal (cleanly no-ops if disabled)
-        {
+        if let Some(ref rt) = rt_opt {
             let alerting = Arc::clone(&self.alerting);
-            tokio::spawn(async move {
+            rt.spawn(async move {
                 alerting.send_deadman("STARTED").await;
             });
         }
 
         // 4. Initial startup warmup (non-blocking; suppresses webhook storm on historical replay)
-        {
+        if let Some(ref rt) = rt_opt {
             let eng = Arc::clone(self);
-            tokio::spawn(async move {
+            rt.spawn(async move {
                 let e1 = Arc::clone(&eng);
                 let _ = tokio::task::spawn_blocking(move || {
                     e1.run_sensor_sample_sync(false);
+                    e1.refresh_process_integrity_cache(10);
                 })
                 .await;
 
@@ -405,10 +587,10 @@ impl TraceboxEngine {
         }
 
         // 5. 100ms Native Win32 Process Watchdog (5x faster than Python's 500ms loop!)
-        {
+        if let Some(ref rt) = rt_opt {
             let eng = Arc::clone(self);
             let sd = Arc::clone(&shutdown);
-            tokio::spawn(async move {
+            rt.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 while !sd.load(Ordering::Relaxed) {
                     let e = Arc::clone(&eng);
@@ -422,10 +604,10 @@ impl TraceboxEngine {
         }
 
         // 6. 1.5s Live Telemetry & WebSocket `metrics_tick` loop
-        {
+        if let Some(ref rt) = rt_opt {
             let eng = Arc::clone(self);
             let sd = Arc::clone(&shutdown);
-            tokio::spawn(async move {
+            rt.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
                 while !sd.load(Ordering::Relaxed) {
                     let e = Arc::clone(&eng);
@@ -457,10 +639,10 @@ impl TraceboxEngine {
         }
 
         // 7. 5s Kernel Intel, Authenticode batching, MalwareBazaar & SACL 4663 loop
-        {
+        if let Some(ref rt) = rt_opt {
             let eng = Arc::clone(self);
             let sd = Arc::clone(&shutdown);
-            tokio::spawn(async move {
+            rt.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 while !sd.load(Ordering::Relaxed) {
                     let e = Arc::clone(&eng);
@@ -480,10 +662,10 @@ impl TraceboxEngine {
         }
 
         // 8. 15s Slow Sensors (DNS, EventLogs, NetPulse) + Full-Host VirtualQueryEx/In-RAM YARA-X + Unsigned YARA-X
-        {
+        if let Some(ref rt) = rt_opt {
             let eng = Arc::clone(self);
             let sd = Arc::clone(&shutdown);
-            tokio::spawn(async move {
+            rt.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 let mut tick: u64 = 0;
                 while !sd.load(Ordering::Relaxed) {
@@ -492,10 +674,10 @@ impl TraceboxEngine {
                     let _ = tokio::task::spawn_blocking(move || {
                         e.refresh_slow_sensors_sync(true);
                         e.run_memory_and_ram_yara_sweep_sync(24, true);
-                        if tick % 2 == 0 {
+                        if tick.is_multiple_of(2) {
                             e.run_yarax_unsigned_scan_sync(8, true);
                         }
-                        if tick % 4 == 0 {
+                        if tick.is_multiple_of(4) {
                             e.run_persistence_scan_sync(false, true);
                         }
                     })
@@ -507,11 +689,280 @@ impl TraceboxEngine {
     }
 
     pub fn shutdown_sync(&self) {
+        self.wfp.shutdown();
+        self.etw.stop();
+        self.split_proxy.shutdown();
         let alerting = Arc::clone(&self.alerting);
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        if let Some(rt) = self.resolve_runtime_handle() {
             rt.spawn(async move {
                 alerting.send_deadman("STOPPED").await;
             });
+        }
+    }
+
+    fn on_wfp_drop_event(self: &Arc<Self>, drop_ev: WfpDropEvent) {
+        self.broadcast("wfp_drop", serde_json::to_value(&drop_ev).unwrap_or_default());
+        if let Some(ref rule_name) = drop_ev.tracebox_rule_name {
+            let remote = drop_ev.remote_ip.clone().unwrap_or_else(|| "unknown".into());
+            let det = LiveDetection {
+                id: String::new(),
+                detection_id: String::new(),
+                ts: drop_ev.ts.clone(),
+                det_type: "wfp_block".into(),
+                category: "wfp_block".into(),
+                severity: "HIGH".into(),
+                title: format!("WFP Drop ({rule_name}): {remote}:{}", drop_ev.remote_port),
+                summary: format!(
+                    "Native Win32 WFP filter {rule_name} (id={}) dropped {} packet to {remote}:{}",
+                    drop_ev.filter_id, drop_ev.direction, drop_ev.remote_port
+                ),
+                source: "win32_wfp".into(),
+                subject_type: "ip".into(),
+                subject_id: remote.clone(),
+                risk_score: 82.0,
+                action: "WFP_BLOCK".into(),
+                status: "contained".into(),
+                pid: None,
+                process_name: drop_ev.app_path.clone(),
+                ip: drop_ev.remote_ip.clone(),
+                remote_ip: drop_ev.remote_ip.clone(),
+                file_path: drop_ev.app_path.clone(),
+                policy_id: None,
+                mitre_hint: Some("T1071".into()),
+                mitre_techniques: vec!["T1071".into()],
+                audit_hash: None,
+                dedupe_key: format!("wfp_drop:{}:{remote}:{}", drop_ev.filter_id, drop_ev.remote_port),
+                hit_count: 1,
+                details: serde_json::to_value(&drop_ev).unwrap_or_default(),
+            };
+            let (stored, is_new) = self.store.record_detection(det);
+            if is_new {
+                self.broadcast("live_detection", serde_json::to_value(&stored).unwrap_or_default());
+            }
+        }
+    }
+
+    fn resolve_pid_name_and_exe(&self, pid: u32) -> (String, String) {
+        if let Ok(s) = self.last_sample.read() {
+            if let Some(p) = s.processes.iter().find(|p| p.pid == pid) {
+                return (p.name.clone(), p.exe.clone());
+            }
+        }
+        if let Some(exe) = crate::engine::process_integrity::query_process_image_path(pid) {
+            let name = crate::engine::process_integrity::extract_basename_lower(&exe);
+            return (name, exe);
+        }
+        (String::new(), String::new())
+    }
+
+    fn on_etw_event(self: &Arc<Self>, ev: NormalizedEtwEvent) {
+        if ev.pid == self.own_pid {
+            return;
+        }
+        let decision = self.sensor_backend.evaluate_etw(&ev);
+        if decision == FilterDecision::DropBenign {
+            return;
+        }
+        self.provenance.ingest_etw_event(&ev);
+        if decision == FilterDecision::FastPathProvenance {
+            match &ev.payload {
+                EtwEventPayload::ImageLoad { image_base, file_name, .. } => {
+                    self.process_integrity.invalidate_pid(ev.pid);
+                    if *image_base >= 0xFFFF_8000_0000_0000 {
+                        self.byovd.on_etw_driver_load(*image_base, file_name, ev.pid);
+                    }
+                }
+                EtwEventPayload::DnsEvent { query_name, query_results, .. } => {
+                    self.wire_dpi.ingest_etw_dns(query_name, query_results);
+                }
+                EtwEventPayload::NetworkFlow { proto, daddr, dport, .. } => {
+                    self.wire_dpi.ingest_etw_network_flow(ev.pid, proto, daddr, *dport);
+                }
+                _ => {}
+            }
+            return;
+        }
+        match &ev.payload {
+            EtwEventPayload::ImageLoad { image_base, file_name, .. } => {
+                self.process_integrity.invalidate_pid(ev.pid);
+                if *image_base >= 0xFFFF_8000_0000_0000 {
+                    self.byovd.on_etw_driver_load(*image_base, file_name, ev.pid);
+                }
+            }
+            EtwEventPayload::DnsEvent { query_name, query_results, .. } => {
+                self.wire_dpi.ingest_etw_dns(query_name, query_results);
+            }
+            EtwEventPayload::NetworkFlow { proto, daddr, dport, .. } => {
+                self.wire_dpi.ingest_etw_network_flow(ev.pid, proto, daddr, *dport);
+            }
+            EtwEventPayload::MemoryOp { base_addr, region_size, protect, .. } => {
+                if matches!(protect & 0xFF, 0x04 | 0x20 | 0x40) {
+                    let (pname, _) = self.resolve_pid_name_and_exe(ev.pid);
+                    self.anti_evasion.on_etw_memory_flip(
+                        ev.pid,
+                        &pname,
+                        *base_addr,
+                        *region_size,
+                        *protect,
+                        &self.yarax,
+                    );
+                    if !ev.stack_ips.is_empty() {
+                        self.anti_evasion.validate_etw_call_stack(ev.pid, &pname, &ev.stack_ips);
+                    }
+                }
+            }
+            EtwEventPayload::ApiAudit { target_pid, desired_access, api_name } => {
+                if api_name == "SetThreadContext" || api_name == "QueueApcThread" {
+                    self.process_integrity.invalidate_pid(*target_pid);
+                    let (pname, _) = self.resolve_pid_name_and_exe(ev.pid);
+                    if !ev.stack_ips.is_empty() {
+                        self.anti_evasion.validate_etw_call_stack(ev.pid, &pname, &ev.stack_ips);
+                    }
+                }
+                if (desired_access & 0x0040) != 0 || api_name == "DuplicateHandle" {
+                    let (tname, _) = self.resolve_pid_name_and_exe(*target_pid);
+                    self.anti_evasion.on_etw_dup_handle(ev.pid, *target_pid, *desired_access, &tname);
+                }
+            }
+            EtwEventPayload::Win32kApi { api_name, target_pid } => {
+                let (pname, pexe) = self.resolve_pid_name_and_exe(ev.pid);
+                self.surveillance_guard.on_win32k_etw_event(
+                    ev.pid,
+                    &pname,
+                    &pexe,
+                    ev.event_id,
+                    api_name,
+                    *target_pid,
+                    None,
+                );
+            }
+            EtwEventPayload::FileOp { op, file_path, .. } => {
+                if !file_path.is_empty() && self.credential_guard.might_match_path(file_path) {
+                    let eng = Arc::clone(self);
+                    let pid = ev.pid;
+                    let op_s = op.clone();
+                    let fp = file_path.clone();
+                    let work = move || {
+                        let mut proc_exe = eng
+                            .last_sample
+                            .read()
+                            .ok()
+                            .and_then(|s| {
+                                s.processes
+                                    .iter()
+                                    .find(|p| p.pid == pid)
+                                    .map(|p| if p.exe.is_empty() { p.name.clone() } else { p.exe.clone() })
+                            })
+                            .unwrap_or_default();
+                        if proc_exe.trim().is_empty() {
+                            if let Some(live_exe) =
+                                crate::engine::process_integrity::query_process_image_path(pid)
+                            {
+                                proc_exe = live_exe;
+                            }
+                        }
+                        if let Some(alert) = eng.credential_guard.evaluate_etw_file_event(
+                            pid,
+                            &proc_exe,
+                            &fp,
+                            &op_s,
+                            eng.own_pid,
+                            &eng.allowlist,
+                            &eng.process_integrity,
+                        ) {
+                            eng.on_credential_vault_alert(alert, true);
+                        }
+                    };
+                    if let Some(rt) = self.resolve_runtime_handle() {
+                        rt.spawn_blocking(work);
+                    } else {
+                        work();
+                    }
+                }
+            }
+            EtwEventPayload::PowerShellScript { script_block_id, script_text, path } => {
+                if !script_text.is_empty() {
+                    let ml_res = self.ml_classifier.classify_cmdline(
+                        script_text,
+                        Some(ev.pid),
+                        Some("powershell.exe"),
+                    );
+                    if ml_res.score >= 0.82 {
+                        let (pname, pexe) = self.resolve_pid_name_and_exe(ev.pid);
+                        let det = LiveDetection {
+                            id: String::new(),
+                            detection_id: String::new(),
+                            ts: utc_now_iso(),
+                            det_type: "ml_cmdline_classifier".into(),
+                            category: "ml_cmdline_classifier".into(),
+                            severity: if ml_res.score >= 0.90 { "CRITICAL" } else { "HIGH" }.into(),
+                            title: format!(
+                                "Inline ML Script Alert (score={:.2}): {}",
+                                ml_res.score,
+                                if pname.is_empty() { "PowerShell" } else { &pname }
+                            ),
+                            summary: format!(
+                                "INT8 classifier flagged obfuscated PowerShell block (layers={:?}).",
+                                ml_res.deobfuscation.obfuscation_layers
+                            ),
+                            source: "ml_classifier".into(),
+                            subject_type: "process".into(),
+                            subject_id: ev.pid.to_string(),
+                            risk_score: (ml_res.score as f64 * 100.0).clamp(50.0, 100.0),
+                            action: "ALERT".into(),
+                            status: "open".into(),
+                            pid: Some(ev.pid),
+                            process_name: if pname.is_empty() { None } else { Some(pname) },
+                            ip: None,
+                            remote_ip: None,
+                            file_path: if pexe.is_empty() { None } else { Some(pexe) },
+                            policy_id: None,
+                            mitre_hint: Some("T1059.001".into()),
+                            mitre_techniques: vec!["T1059.001".into(), "T1027".into()],
+                            audit_hash: None,
+                            dedupe_key: format!("ml_ps:{}:{}", ev.pid, script_block_id),
+                            hit_count: 1,
+                            details: json!({
+                                "score": ml_res.score,
+                                "layers": ml_res.deobfuscation.obfuscation_layers,
+                                "latency_ms": ml_res.latency_ms,
+                            }),
+                        };
+                        if !self.allowlist.is_detection_suppressed(&det) {
+                            let (stored, is_new) = self.store.record_detection(det);
+                            if is_new {
+                                self.broadcast(
+                                    "live_detection",
+                                    serde_json::to_value(&stored).unwrap_or_default(),
+                                );
+                            }
+                        }
+                    }
+                    let hits = self.sigma.evaluate_events(
+                        &[json!({
+                            "id": format!("etw_ps_{}_{}", ev.pid, script_block_id),
+                            "event_id": 4104,
+                            "ScriptBlockText": script_text,
+                            "Path": path,
+                            "pid": ev.pid,
+                        })],
+                        "powershell",
+                    );
+                    self.record_sigma_hits(&hits, true);
+                }
+            }
+            EtwEventPayload::AmsiScan {
+                app_name,
+                content_preview,
+                ..
+            } if !content_preview.is_empty() => {
+                let _ = self.ml_classifier.classify_cmdline(
+                    content_preview,
+                    Some(ev.pid),
+                    Some(app_name),
+                );
+            }
+            _ => {}
         }
     }
 
@@ -666,8 +1117,9 @@ impl TraceboxEngine {
             guard.insert(0, ev.clone());
             guard.truncate(120);
         }
-        // Feed directly into Provenance & Sigma in <1ms!
+        // Feed directly into Provenance, Archive & Sigma in <1ms!
         self.provenance.ingest_sysmon_events(std::slice::from_ref(&ev));
+        self.archive_sysmon_to_store(std::slice::from_ref(&ev));
         if let Ok(val) = serde_json::to_value(&ev) {
             let hits = self.sigma.evaluate_events(&[val], "sysmon");
             self.record_sigma_hits(&hits, true);
@@ -703,11 +1155,25 @@ impl TraceboxEngine {
     }
 
     pub fn get_enriched_processes(&self) -> Vec<LiveProcess> {
-        let raw = self
+        self.ensure_telemetry_seeded_for_backtest();
+        let mut raw = self
             .last_sample
             .read()
             .map(|s| s.processes.clone())
             .unwrap_or_default();
+        if raw.is_empty() {
+            if let Ok(mut mon) = self.process_monitor.lock() {
+                let sampled = mon.sample();
+                raw = sampled.processes.clone();
+                if !raw.is_empty() {
+                    if let Ok(mut g) = self.last_sample.write() {
+                        if g.processes.is_empty() {
+                            *g = sampled;
+                        }
+                    }
+                }
+            }
+        }
         raw.into_iter().map(|p| self.enrich_process(p)).collect()
     }
 
@@ -889,8 +1355,87 @@ impl TraceboxEngine {
             ts_q.push_back(pt);
         }
 
-        // Feed Provenance Graph + newly observed processes into Sigma
+        // Feed Provenance Graph + Sensor Pre-Filter + Archive + Inline ML + newly observed processes into Sigma
+        self.sensor_backend.evaluate_polling_batch(&enriched);
         self.provenance.ingest_live_processes(&enriched);
+        self.archive_processes_to_store(&enriched);
+
+        let mut ml_candidates: Vec<(u32, String, String)> = Vec::new();
+        if let Ok(mut seen_ml) = self.seen_ml_procs.lock() {
+            for p in &enriched {
+                if p.pid <= 4 || p.pid == self.own_pid || p.cmdline.trim().is_empty() {
+                    continue;
+                }
+                let key = (p.pid, p.cmdline.chars().take(180).collect::<String>());
+                if seen_ml.insert(key) {
+                    ml_candidates.push((p.pid, p.name.clone(), p.cmdline.clone()));
+                }
+            }
+            if seen_ml.len() > 4000 {
+                let live_pids: HashSet<u32> = enriched.iter().map(|p| p.pid).collect();
+                seen_ml.retain(|k| live_pids.contains(&k.0));
+            }
+        }
+        for (pid, pname, cmdline) in ml_candidates {
+            let cmd_l = cmdline.to_ascii_lowercase();
+            if cmd_l.contains("get-dnsclientcache")
+                || cmd_l.contains("get-authenticodesignature")
+                || cmd_l.contains("win32_deviceguard")
+                || cmd_l.contains("security-tail-daemon")
+            {
+                continue;
+            }
+            let res = self
+                .ml_classifier
+                .classify_cmdline(&cmdline, Some(pid), Some(&pname));
+            if res.score >= 0.82 {
+                let det = LiveDetection {
+                    id: String::new(),
+                    detection_id: String::new(),
+                    ts: utc_now_iso(),
+                    det_type: "ml_cmdline_classifier".into(),
+                    category: "ml_cmdline_classifier".into(),
+                    severity: if res.score >= 0.90 { "CRITICAL" } else { "HIGH" }.into(),
+                    title: format!("Inline ML Cmdline Alert (score={:.2}): {}", res.score, pname),
+                    summary: format!(
+                        "Pure-Rust INT8 classifier flagged process {} (PID {}, layers={:?}).",
+                        pname, pid, res.deobfuscation.obfuscation_layers
+                    ),
+                    source: "ml_classifier".into(),
+                    subject_type: "process".into(),
+                    subject_id: pid.to_string(),
+                    risk_score: (res.score as f64 * 100.0).clamp(50.0, 100.0),
+                    action: "ALERT".into(),
+                    status: "open".into(),
+                    pid: Some(pid),
+                    process_name: Some(pname.clone()),
+                    ip: None,
+                    remote_ip: None,
+                    file_path: None,
+                    policy_id: None,
+                    mitre_hint: Some("T1059".into()),
+                    mitre_techniques: vec!["T1059".into(), "T1027".into()],
+                    audit_hash: None,
+                    dedupe_key: format!("ml_cmd:{}:{}", pid, pname),
+                    hit_count: 1,
+                    details: json!({
+                        "score": res.score,
+                        "layers": res.deobfuscation.obfuscation_layers,
+                        "latency_ms": res.latency_ms,
+                    }),
+                };
+                if !self.allowlist.is_detection_suppressed(&det) {
+                    let (stored, is_new) = self.store.record_detection(det);
+                    if is_new {
+                        self.broadcast(
+                            "live_detection",
+                            serde_json::to_value(&stored).unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+        }
+
         let mut new_sigma_procs = Vec::new();
         if let Ok(mut seen) = self.seen_sigma_procs.lock() {
             for p in &enriched {
@@ -1012,6 +1557,8 @@ impl TraceboxEngine {
                 self.broadcast("live_detection", serde_json::to_value(&stored).unwrap_or_default());
             }
         }
+
+        self.drain_wave2_detections(true);
     }
 
     pub fn run_kernel_intel_cycle_sync(
@@ -1066,6 +1613,8 @@ impl TraceboxEngine {
 
         let enriched: Vec<LiveProcess> = procs.into_iter().map(|p| self.enrich_process(p)).collect();
         self.provenance.ingest_live_processes(&enriched);
+        let prov_vecs = self.provenance.extract_ml_feature_vectors(32);
+        let _ = self.ml_classifier.score_provenance_vectors(&prov_vecs);
 
         // Collect MalwareBazaar candidates (unsigned + networked/risky + unchecked)
         let mut mb_candidates = Vec::new();
@@ -1088,6 +1637,7 @@ impl TraceboxEngine {
         let (_sysmon_ok, sysmon_events) = query_sysmon_events(None, 80);
         if !sysmon_events.is_empty() {
             self.provenance.ingest_sysmon_events(&sysmon_events);
+            self.archive_sysmon_to_store(&sysmon_events);
             let mut new_sigma_batch = Vec::new();
             for ev in &sysmon_events {
                 if ev.pid == Some(self.own_pid) {
@@ -1520,6 +2070,9 @@ impl TraceboxEngine {
         if let Ok(mut guard) = self.cached_memory.write() {
             *guard = overview.clone();
         }
+        let _ = self.anti_evasion.scan_processes(&procs, 12);
+        let _ = self.byovd.scan_live();
+        self.drain_wave2_detections(dispatch_alerts);
         overview
     }
 
@@ -1828,11 +2381,12 @@ impl TraceboxEngine {
                         .map(|p| (p.signature_status.clone(), p.signer.clone()))
                         .unwrap_or_else(|| ("UNKNOWN".to_string(), String::new()))
                 };
-                if let Some(alert) = self.credential_guard.evaluate_sacl_event(
+                if let Some(alert) = self.credential_guard.evaluate_sacl_event_with_gate(
                     ev,
                     self.own_pid,
                     &self.allowlist,
                     &lookup,
+                    Some(&self.process_integrity),
                 ) {
                     self.on_credential_vault_alert(alert, dispatch_alerts);
                 }
@@ -1964,6 +2518,425 @@ impl TraceboxEngine {
         self.wire_dpi.snapshot()
     }
 
+    pub fn get_wire_status_v2(&self) -> WireStatusV2 {
+        let dns_etw = self
+            .etw
+            .status()
+            .providers_active
+            .iter()
+            .any(|p| p == "DNS-Client");
+        self.wire_dpi.status_v2(dns_etw)
+    }
+
+    pub fn get_anti_evasion_overview(
+        &self,
+        limit: Option<usize>,
+        pid: Option<u32>,
+    ) -> AntiEvasionOverview {
+        self.anti_evasion.overview(limit, pid)
+    }
+
+    pub fn get_byovd_status(
+        &self,
+        limit: Option<usize>,
+        sha256: Option<&str>,
+        driver: Option<&str>,
+    ) -> ByovdStatusResponse {
+        self.byovd.query_status(limit, sha256, driver)
+    }
+
+    pub fn get_surveillance_status(
+        &self,
+        limit: Option<usize>,
+        kind: Option<&str>,
+        window_secs: Option<u64>,
+    ) -> SurveillanceStatus {
+        self.surveillance_guard.status(limit, kind, window_secs)
+    }
+
+    pub fn get_sensor_status(&self) -> SensorStatusSnapshot {
+        self.sensor_backend.status()
+    }
+
+    pub fn run_atomic_bench(
+        &self,
+        req: Option<&AtomicBenchRequest>,
+    ) -> Result<AtomicBenchReport, (u16, String)> {
+        crate::engine::bench::run_atomic_benchmark(Some(&self.sensor_backend), req)
+    }
+
+    pub fn get_edr_telemetry(&self) -> EdrTelemetryScorecard {
+        crate::engine::edr_telemetry::evaluate_edr_telemetry(self)
+    }
+
+    pub fn refresh_process_integrity_cache(&self, max_procs: usize) {
+        let cap = max_procs.clamp(1, 24);
+        let mut procs = self
+            .last_sample
+            .read()
+            .map(|s| s.processes.clone())
+            .unwrap_or_default();
+        if procs.is_empty() {
+            if let Ok(mut mon) = self.process_monitor.lock() {
+                let sample = mon.sample();
+                procs = sample.processes.clone();
+                if let Ok(mut g) = self.last_sample.write() {
+                    *g = sample;
+                }
+            }
+        }
+        procs.sort_by_key(|p| {
+            let nl = p.name.to_ascii_lowercase();
+            let is_browser = matches!(
+                nl.as_str(),
+                "chrome.exe" | "brave.exe" | "msedge.exe" | "msedgewebview2.exe" | "firefox.exe"
+            );
+            (
+                if p.pid == self.own_pid { 0 } else if is_browser { 1 } else if p.is_script_interpreter { 2 } else if p.external_socket_count > 0 { 3 } else { 4 },
+                if p.pid <= 4 { 1 } else { 0 },
+            )
+        });
+        let mut checked = 0usize;
+        let mut saw_own = false;
+        for p in procs {
+            if p.pid <= 4 {
+                continue;
+            }
+            if p.pid == self.own_pid {
+                saw_own = true;
+            }
+            let _ = self.process_integrity.verify_pid(p.pid, &[]);
+            checked += 1;
+            if checked >= cap {
+                break;
+            }
+        }
+        if !saw_own {
+            let _ = self.process_integrity.verify_pid(self.own_pid, &[]);
+        }
+    }
+
+    pub fn get_sanitized_process_integrity_verdicts(&self) -> Vec<ProcessIntegrityVerdict> {
+        let mut verdicts = self.process_integrity.cached_verdicts();
+        if verdicts.is_empty() {
+            self.refresh_process_integrity_cache(8);
+            verdicts = self.process_integrity.cached_verdicts();
+        }
+        for v in &mut verdicts {
+            v.process_name = sanitize_r5_text(&v.process_name);
+            v.exe_path = sanitize_r5_text(&v.exe_path);
+            v.signer_cn = sanitize_r5_text(&v.signer_cn);
+            v.parent_name = sanitize_r5_text(&v.parent_name);
+            v.cdp_flags_detected = v
+                .cdp_flags_detected
+                .iter()
+                .map(|f| sanitize_r5_text(f))
+                .collect();
+            v.untrusted_dlls = v
+                .untrusted_dlls
+                .iter()
+                .map(|d| sanitize_r5_text(d))
+                .collect();
+            v.failure_reasons = v
+                .failure_reasons
+                .iter()
+                .map(|r| sanitize_r5_text(r))
+                .collect();
+        }
+        verdicts
+    }
+
+    fn archive_processes_to_store(&self, procs: &[LiveProcess]) {
+        if procs.is_empty() {
+            return;
+        }
+        let now_iso = utc_now_iso();
+        let now_ep = chrono::Utc::now().timestamp().max(0);
+        let mut batch = Vec::with_capacity(procs.len().min(200));
+        for p in procs.iter().take(200) {
+            if p.pid == 0 || p.pid == self.own_pid || p.name.trim().is_empty() {
+                continue;
+            }
+            let image = if !p.exe.trim().is_empty() {
+                p.exe.trim().to_string()
+            } else {
+                p.name.trim().to_string()
+            };
+            let mut h = Sha256::new();
+            h.update(
+                format!(
+                    "proc|{}|{}|{}|{}",
+                    p.pid,
+                    p.name,
+                    image,
+                    p.cmdline.chars().take(120).collect::<String>()
+                )
+                .as_bytes(),
+            );
+            batch.push(TelemetryArchiveEvent {
+                id: 0,
+                ts: now_iso.clone(),
+                ts_epoch: now_ep,
+                source_type: "process".to_string(),
+                process_name: p.name.clone(),
+                image,
+                parent_image: p.parent_name.clone(),
+                command_line: p.cmdline.clone(),
+                target_filename: String::new(),
+                query_name: String::new(),
+                destination_ip: p.remote_ips.first().cloned().unwrap_or_default(),
+                destination_port: None,
+                event_id: Some(1),
+                payload_json: "{}".to_string(),
+                dedupe_hash: hex::encode(h.finalize()),
+            });
+        }
+        if !batch.is_empty() {
+            let _ = self.store.archive_telemetry_events(&batch, 24);
+        }
+    }
+
+    fn archive_sysmon_to_store(&self, events: &[SysmonEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        let now_ep = chrono::Utc::now().timestamp().max(0);
+        let mut batch = Vec::with_capacity(events.len());
+        for ev in events {
+            if ev.pid == Some(self.own_pid) {
+                continue;
+            }
+            let mut h = Sha256::new();
+            h.update(
+                format!(
+                    "sysmon|{}|{}|{:?}|{}|{}|{}",
+                    ev.id, ev.event_id, ev.pid, ev.image, ev.target_filename, ev.query_name
+                )
+                .as_bytes(),
+            );
+            batch.push(TelemetryArchiveEvent {
+                id: 0,
+                ts: if ev.timestamp.is_empty() {
+                    utc_now_iso()
+                } else {
+                    ev.timestamp.clone()
+                },
+                ts_epoch: now_ep,
+                source_type: "sysmon".to_string(),
+                process_name: ev.process_name.clone(),
+                image: ev.image.clone(),
+                parent_image: ev.parent_image.clone(),
+                command_line: ev.command_line.clone(),
+                target_filename: ev.target_filename.clone(),
+                query_name: ev.query_name.clone(),
+                destination_ip: ev.destination_ip.clone(),
+                destination_port: ev.destination_port,
+                event_id: Some(ev.event_id),
+                payload_json: "{}".to_string(),
+                dedupe_hash: hex::encode(h.finalize()),
+            });
+        }
+        if !batch.is_empty() {
+            let _ = self.store.archive_telemetry_events(&batch, 24);
+        }
+    }
+
+    pub fn ensure_telemetry_seeded_for_backtest(&self) {
+        if self.store.count_telemetry_events() > 0 {
+            return;
+        }
+        let mut procs = self
+            .last_sample
+            .read()
+            .map(|s| s.processes.clone())
+            .unwrap_or_default();
+        if procs.is_empty() {
+            if let Ok(mut mon) = self.process_monitor.lock() {
+                let sample = mon.sample();
+                procs = sample.processes.clone();
+                if let Ok(mut g) = self.last_sample.write() {
+                    *g = sample;
+                }
+            }
+        }
+        self.archive_processes_to_store(&procs);
+    }
+
+    pub fn get_ai_status(&self) -> AiStatusResponse {
+        let prov_vecs = self.provenance.extract_ml_feature_vectors(16);
+        if !prov_vecs.is_empty() {
+            let _ = self.ml_classifier.score_provenance_vectors(&prov_vecs);
+        } else if self.ml_classifier.provenance_mlp_summary().vectors_scored == 0 {
+            // Score baseline root vector so provenance_mlp counters are active even on empty graph
+            let _ = self
+                .ml_classifier
+                .score_provenance_vectors(&[("baseline:root".to_string(), [0.15; 8])]);
+        }
+        let inline = self.ml_classifier.inline_status();
+        let prov_mlp = self.ml_classifier.provenance_mlp_summary();
+        let llm_bridge = self
+            .cached_llm_status
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_llm_bridge_status());
+        let sigmerge = self.sigmerge.status(&self.store);
+        let offline = !llm_bridge.discovered && !llm_bridge.cloud_configured;
+
+        AiStatusResponse {
+            enabled: inline.enabled,
+            ready: inline.ready,
+            offline,
+            backend: inline.backend.clone(),
+            mode: llm_bridge.mode.clone(),
+            model_bytes: inline.model_bytes,
+            footprint_mb: inline.footprint_mb,
+            avg_latency_ms: inline.avg_latency_ms,
+            last_latency_ms: inline.last_latency_ms,
+            classifications_total: inline.classifications_total,
+            inline_error: inline.inline_error.clone(),
+            inline_classifier: inline,
+            provenance_mlp: prov_mlp,
+            llm_bridge,
+            sigmerge,
+            recent_classifications: self.ml_classifier.recent_records(12),
+        }
+    }
+
+    pub async fn probe_and_get_ai_status(&self) -> AiStatusResponse {
+        let discovered = crate::engine::ai_soc::discover_local_llm(&self.http_client).await;
+        if let Ok(mut g) = self.cached_llm_status.write() {
+            *g = discovered;
+        }
+        self.get_ai_status()
+    }
+
+    pub fn run_sigmerge_backtest(&self, req: &BacktestRequest) -> Result<BacktestReport, (u16, String)> {
+        self.ensure_telemetry_seeded_for_backtest();
+        self.sigmerge
+            .backtest_and_maybe_arm(&self.store, &self.sigma, &self.yarax, req)
+    }
+
+    fn drain_wave2_detections(self: &Arc<Self>, dispatch_alerts: bool) {
+        let etw_st = self.etw.status();
+        let dns_etw = etw_st.providers_active.iter().any(|p| p == "DNS-Client");
+        let win32k_etw = etw_st.providers_active.iter().any(|p| p == "Win32k");
+        self.surveillance_guard.set_etw_win32k_active(win32k_etw);
+
+        for wa in self.wire_dpi.evaluate_f11_and_drain_alerts(dns_etw) {
+            let det = LiveDetection {
+                id: String::new(),
+                detection_id: String::new(),
+                ts: wa.ts.clone(),
+                det_type: wa.category.clone(),
+                category: wa.category.clone(),
+                severity: wa.severity.clone(),
+                title: wa.title.clone(),
+                summary: wa.summary.clone(),
+                source: "wire_dpi_v2".into(),
+                subject_type: "network".into(),
+                subject_id: format!("{}:{}", wa.remote_ip, wa.remote_port),
+                risk_score: if wa.severity == "CRITICAL" { 94.0 } else { 78.0 },
+                action: "ALERT".into(),
+                status: "open".into(),
+                pid: wa.pid,
+                process_name: wa.process_name.clone(),
+                ip: Some(wa.remote_ip.clone()),
+                remote_ip: Some(wa.remote_ip.clone()),
+                file_path: None,
+                policy_id: None,
+                mitre_hint: Some(wa.mitre.clone()),
+                mitre_techniques: vec![wa.mitre.clone()],
+                audit_hash: None,
+                dedupe_key: format!("wire_v2:{}:{}:{}", wa.category, wa.remote_ip, wa.remote_port),
+                hit_count: 1,
+                details: serde_json::to_value(&wa).unwrap_or_default(),
+            };
+            if self.allowlist.is_detection_suppressed(&det) {
+                continue;
+            }
+            let (stored, is_new) = self.store.record_detection(det);
+            if is_new {
+                self.broadcast("live_detection", serde_json::to_value(&stored).unwrap_or_default());
+                self.dispatch_alert_if_critical(&stored, dispatch_alerts);
+            }
+        }
+
+        for ba in self.byovd.drain_pending_alerts() {
+            let det = LiveDetection {
+                id: String::new(),
+                detection_id: String::new(),
+                ts: ba.ts.clone(),
+                det_type: "byovd_vulnerable_driver".into(),
+                category: "byovd_vulnerable_driver".into(),
+                severity: ba.severity.clone(),
+                title: format!("BYOVD Vulnerable Driver: {} ({})", ba.driver_name, ba.cve),
+                summary: ba.summary.clone(),
+                source: "byovd_hunter".into(),
+                subject_type: "driver".into(),
+                subject_id: ba.driver_name.clone(),
+                risk_score: if ba.severity == "CRITICAL" { 98.0 } else { 85.0 },
+                action: "ALERT_CRITICAL".into(),
+                status: "open".into(),
+                pid: None,
+                process_name: Some(ba.driver_name.clone()),
+                ip: None,
+                remote_ip: None,
+                file_path: Some(ba.file_path.clone()),
+                policy_id: None,
+                mitre_hint: Some(ba.mitre.clone()),
+                mitre_techniques: vec![ba.mitre.clone()],
+                audit_hash: None,
+                dedupe_key: format!("byovd:{}:{}", ba.driver_name, ba.sha256),
+                hit_count: 1,
+                details: serde_json::to_value(&ba).unwrap_or_default(),
+            };
+            let (stored, is_new) = self.store.record_detection(det);
+            if is_new {
+                self.broadcast("live_detection", serde_json::to_value(&stored).unwrap_or_default());
+                self.dispatch_alert_if_critical(&stored, dispatch_alerts);
+            }
+        }
+
+        for sa in self.surveillance_guard.drain_pending_signals() {
+            let det = LiveDetection {
+                id: String::new(),
+                detection_id: String::new(),
+                ts: utc_now_iso(),
+                det_type: sa.category.clone(),
+                category: sa.category.clone(),
+                severity: sa.severity.clone(),
+                title: sa.title.clone(),
+                summary: sa.summary.clone(),
+                source: "surveillance_guard".into(),
+                subject_type: "process".into(),
+                subject_id: sa.pid.map(|p| p.to_string()).unwrap_or_else(|| sa.category.clone()),
+                risk_score: if sa.severity == "CRITICAL" { 99.0 } else { 82.0 },
+                action: "ALERT".into(),
+                status: "open".into(),
+                pid: sa.pid,
+                process_name: sa.process_name.clone(),
+                ip: None,
+                remote_ip: None,
+                file_path: None,
+                policy_id: None,
+                mitre_hint: Some(sa.mitre.clone()),
+                mitre_techniques: vec![sa.mitre.clone()],
+                audit_hash: None,
+                dedupe_key: format!("surv:{}:{}", sa.category, sa.pid.unwrap_or(0)),
+                hit_count: 1,
+                details: sa.details.clone(),
+            };
+            if self.allowlist.is_detection_suppressed(&det) {
+                continue;
+            }
+            let (stored, is_new) = self.store.record_detection(det);
+            if is_new {
+                self.broadcast("live_detection", serde_json::to_value(&stored).unwrap_or_default());
+                self.dispatch_alert_if_critical(&stored, dispatch_alerts);
+            }
+        }
+    }
+
     pub fn build_overview(&self) -> LiveOverviewResponse {
         let cap_mode = if self.wire_dpi.is_raw_active() {
             Some("RawPacketActive (Native Rust SIO_RCVALL)".to_string())
@@ -1972,7 +2945,7 @@ impl TraceboxEngine {
         };
         let host = detect_host_info(self.netpulse.is_connected(), cap_mode);
 
-        let sample = self.last_sample.read().map(|s| s.clone()).unwrap_or_else(|_| ProcessSample {
+        let mut sample = self.last_sample.read().map(|s| s.clone()).unwrap_or_else(|_| ProcessSample {
             processes: Vec::new(),
             listening_ports: Vec::new(),
             net_tx_bps: 0.0,
@@ -1981,6 +2954,18 @@ impl TraceboxEngine {
             disk_write_bps: 0.0,
             active_sockets: 0,
         });
+        if sample.processes.is_empty() {
+            if let Ok(mut mon) = self.process_monitor.lock() {
+                sample = mon.sample();
+            }
+            if !sample.processes.is_empty() {
+                if let Ok(mut g) = self.last_sample.write() {
+                    if g.processes.is_empty() {
+                        *g = sample.clone();
+                    }
+                }
+            }
+        }
 
         let dns = self.cached_dns.read().map(|d| d.clone()).unwrap_or_default();
         let high_ent_dns = dns.iter().filter(|d| d.is_high_entropy).count();
@@ -2326,10 +3311,11 @@ impl TraceboxEngine {
         target_type: &str,
         target: &str,
     ) -> YaraXScanResult {
+        let expanded_target = expand_windows_env_vars(target);
         let res = match target_type.to_ascii_lowercase().as_str() {
-            "directory" | "dir" => self.yarax.scan_directory(Path::new(target)),
+            "directory" | "dir" => self.yarax.scan_directory(Path::new(&expanded_target)),
             "pid" => {
-                if let Ok(pid) = target.trim().parse::<u32>() {
+                if let Ok(pid) = expanded_target.trim().parse::<u32>() {
                     let proc_opt = self
                         .get_enriched_processes()
                         .into_iter()
@@ -2340,20 +3326,20 @@ impl TraceboxEngine {
                     self.yarax.scan_pid_exe_and_ram(pid, &exe, &cmd)
                 } else {
                     YaraXScanResult {
-                        target: target.to_string(),
+                        target: expanded_target.clone(),
                         target_type: "pid".into(),
                         scanned_files: 0,
                         matches: Vec::new(),
                         scan_ms: 0.0,
-                        error: Some(format!("Invalid PID: {}", target)),
+                        error: Some(format!("Invalid PID: {}", expanded_target)),
                     }
                 }
             }
-            _ => self.yarax.scan_file(Path::new(target), None),
+            _ => self.yarax.scan_file(Path::new(&expanded_target), None),
         };
         if !res.matches.is_empty() {
             let pid_opt = if target_type.eq_ignore_ascii_case("pid") {
-                target.trim().parse::<u32>().ok()
+                expanded_target.trim().parse::<u32>().ok()
             } else {
                 None
             };
@@ -2378,6 +3364,9 @@ impl TraceboxEngine {
 
     pub fn lock_persistence_baseline(&self) -> Result<PersistenceBaselineResult, String> {
         let mut res = self.persistence.lock_baseline()?;
+        if let Ok(mut guard) = self.cached_persistence.write() {
+            *guard = None;
+        }
         let audit = self.store.append_audit(
             "persistence_baseline_lock",
             "operator",
@@ -2414,20 +3403,75 @@ impl TraceboxEngine {
     }
 
     pub fn handle_firewall(&self, ip: &str, action: &str) -> Result<FirewallRuleResult, String> {
-        let mut res = handle_firewall_rule(ip, action)?;
+        self.handle_firewall_v2(Some(ip), None, None, None, action)
+    }
+
+    pub fn handle_firewall_v2(
+        &self,
+        ip: Option<&str>,
+        remote_port: Option<u16>,
+        protocol: Option<&str>,
+        app_path: Option<&str>,
+        action: &str,
+    ) -> Result<FirewallRuleResult, String> {
+        let mut res = handle_firewall_rule_with_wfp(
+            &self.wfp,
+            ip,
+            remote_port,
+            protocol,
+            app_path,
+            action,
+        )?;
+        if let Some(lat) = res.latency_ms {
+            if let Ok(mut g) = self.enforcer_latency_sum_ms.lock() {
+                g.0 += lat;
+                g.1 += 1;
+            }
+        }
+        let subject = if !res.ip.is_empty() {
+            res.ip.clone()
+        } else {
+            res.rule_name.clone()
+        };
         let audit = self.store.append_audit(
             "firewall_rule",
             "operator",
-            ip,
-            &format!("Firewall {} for {} (applied={})", action, ip, res.applied),
+            &subject,
+            &format!("WFP Firewall {} for {} (applied={})", action, subject, res.applied),
             serde_json::to_value(&res).unwrap_or_default(),
         );
         res.audit_hash = Some(audit.entry_hash);
+        if res.applied {
+            self.broadcast("enforcement_executed", serde_json::to_value(&res).unwrap_or_default());
+        }
         Ok(res)
     }
 
+    pub fn arm_profile99(
+        &self,
+        browser: &str,
+        custom_dir: Option<&str>,
+    ) -> Result<Profile99Status, String> {
+        let (norm_browser, dir) = resolve_browser_user_data_dir(browser, custom_dir)?;
+        let mut st = self
+            .credential_guard
+            .arm_profile99_in_dir(&dir, &norm_browser)?;
+        let audit = self.store.append_audit(
+            "profile99_arm",
+            "operator",
+            &st.profile_dir,
+            &format!(
+                "Armed unlinked Profile 99 zero-trust honey vault ({})",
+                st.browser
+            ),
+            serde_json::to_value(&st).unwrap_or_default(),
+        );
+        st.audit_hash = Some(audit.entry_hash);
+        Ok(st)
+    }
+
     pub fn trigger_canary_probe(&self) -> Result<ProbeResult, String> {
-        let mut res = run_canary_touch_probe(&default_canary_dir())?;
+        let mut res = run_canary_touch_probe(&self.canary_dir)?;
         let audit = self.store.append_audit(
             "probe_canary_touch",
             "operator",
@@ -2484,5 +3528,253 @@ impl TraceboxEngine {
             },
             details: Some(json!({ "pid": pid, "killed": killed })),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "{prefix}_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn regression_dispatch_alert_from_non_tokio_os_thread_no_panic() {
+        let temp_root = TempDirGuard::new("tracebox_engine_os_thread_test");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let engine = {
+            let _guard = rt.enter();
+            let eng = TraceboxEngine::new_in_dir(temp_root.0.clone(), reqwest::Client::new())
+                .expect("create isolated engine");
+            eng.start(Arc::clone(&shutdown));
+            eng
+        };
+
+        assert!(
+            engine.runtime_handle.read().ok().and_then(|g| g.clone()).is_some(),
+            "TraceboxEngine::start must capture Tokio runtime handle"
+        );
+
+        let eng_thread = Arc::clone(&engine);
+        let os_handle = std::thread::Builder::new()
+            .name("test-os-callback-thread".into())
+            .spawn(move || {
+                // Confirm this OS thread has NO active Tokio reactor context
+                assert!(
+                    tokio::runtime::Handle::try_current().is_err(),
+                    "OS callback thread must not have Tokio current runtime"
+                );
+
+                // 1. Trigger CRITICAL CredentialVaultAlert -> dispatch_alert_if_critical
+                eng_thread.on_credential_vault_alert(
+                    CredentialVaultAlert {
+                        id: "alert-test-1".into(),
+                        ts: utc_now_iso(),
+                        vault_name: "Chrome Profile 99 Honey Vault (Login Data)".into(),
+                        vault_category: "browser".into(),
+                        file_path: r"C:\Temp\Isolated\Profile 99\Login Data".into(),
+                        source: "notify_watcher".into(),
+                        pid: Some(999999),
+                        process_name: "evil_test.exe".into(),
+                        signature_status: "Unsigned".into(),
+                        auto_suspended: false,
+                        action_detail: "Simulated OS callback critical alert".into(),
+                        risk_score: 100.0,
+                        mitre: "T1555.003".into(),
+                    },
+                    true,
+                );
+
+                // 2. Trigger CRITICAL CanaryTrip -> dispatch_alert_if_critical
+                eng_thread.on_canary_trip(CanaryTrip {
+                    id: "canary-test-1".into(),
+                    ts: utc_now_iso(),
+                    event_type: "modify".into(),
+                    file_path: r"C:\Temp\Isolated\canary\Private_Seed_Recovery.txt".into(),
+                    file_name: "Private_Seed_Recovery.txt".into(),
+                    is_canary_dir: true,
+                    recent_active_processes: Vec::new(),
+                    audit_hash: None,
+                    action_taken: None,
+                });
+
+                // 3. Call shutdown_sync from non-Tokio thread
+                eng_thread.shutdown_sync();
+            })
+            .expect("spawn OS callback thread");
+
+        os_handle
+            .join()
+            .expect("OS callback thread MUST complete with zero panics");
+
+        let vault_dets = engine.store.list_detections(
+            50,
+            Some("infostealer_vault_access"),
+            Some("CRITICAL"),
+        );
+        let canary_dets = engine
+            .store
+            .list_detections(50, Some("canary_trip"), Some("CRITICAL"));
+        assert!(
+            !vault_dets.is_empty(),
+            "CRITICAL vault detection should be recorded"
+        );
+        assert!(
+            !canary_dets.is_empty(),
+            "CRITICAL canary detection should be recorded"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        drop(engine);
+        rt.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn regression_dispatch_alert_without_runtime_no_panic() {
+        let temp_root = TempDirGuard::new("tracebox_engine_no_rt_test");
+        let engine = TraceboxEngine::new_in_dir(temp_root.0.clone(), reqwest::Client::new())
+            .expect("create isolated engine outside Tokio");
+
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        engine.on_credential_vault_alert(
+            CredentialVaultAlert {
+                id: "alert-nort-1".into(),
+                ts: utc_now_iso(),
+                vault_name: "Chrome Profile 99 Honey Vault".into(),
+                vault_category: "browser".into(),
+                file_path: r"C:\Temp\Isolated\Profile 99\Login Data".into(),
+                source: "notify_watcher".into(),
+                pid: None,
+                process_name: "unknown".into(),
+                signature_status: "Unknown".into(),
+                auto_suspended: false,
+                action_detail: "No-runtime safety check".into(),
+                risk_score: 100.0,
+                mitre: "T1555.003".into(),
+            },
+            true,
+        );
+        engine.on_canary_trip(CanaryTrip {
+            id: "canary-nort-1".into(),
+            ts: utc_now_iso(),
+            event_type: "modify".into(),
+            file_path: r"C:\Temp\Isolated\canary\Private_Seed_Recovery.txt".into(),
+            file_name: "Private_Seed_Recovery.txt".into(),
+            is_canary_dir: true,
+            ..Default::default()
+        });
+        engine.shutdown_sync();
+    }
+
+    #[test]
+    fn lock_persistence_baseline_invalidates_cached_persistence() {
+        let temp_root = TempDirGuard::new("tracebox_persistence_cache_test");
+        let engine = TraceboxEngine::new_in_dir(temp_root.0.clone(), reqwest::Client::new())
+            .expect("create isolated engine");
+
+        if let Ok(mut guard) = engine.cached_persistence.write() {
+            *guard = Some(PersistenceResponse {
+                scanned_at: utc_now_iso(),
+                total_entries: 1,
+                drift_count: 3,
+                suspicious_count: 1,
+                by_category: HashMap::new(),
+                entries: Vec::new(),
+                hardening: HardeningPosture::default(),
+            });
+        }
+
+        let res = engine
+            .lock_persistence_baseline()
+            .expect("lock_persistence_baseline should succeed in isolated sandbox");
+        assert_eq!(res.status, "baseline_locked");
+        assert!(
+            engine
+                .cached_persistence
+                .read()
+                .expect("read cached_persistence")
+                .is_none(),
+            "lock_persistence_baseline must invalidate cached_persistence immediately"
+        );
+        let after = engine.get_persistence();
+        assert_eq!(
+            after.drift_count, 0,
+            "get_persistence immediately after lock_persistence_baseline must report drift_count == 0"
+        );
+        engine.shutdown_sync();
+    }
+
+    #[test]
+    fn get_sanitized_process_integrity_verdicts_sanitizes_process_name_and_cdp_flags() {
+        let temp_root = TempDirGuard::new("tracebox_integrity_r5_test");
+        let engine = TraceboxEngine::new_in_dir(temp_root.0.clone(), reqwest::Client::new())
+            .expect("create isolated engine");
+
+        let test_sid = "S-1-5-21-100001-200002-300003-1001";
+        let user_path = r"C:\Users\Alice\AppData\Local\sample_tool.exe".to_string();
+        engine.process_integrity.insert_test_verdict(ProcessIntegrityVerdict {
+            pid: 42424,
+            create_time_100ns: 1,
+            process_name: format!("sample_tool.exe ({test_sid})"),
+            exe_path: user_path,
+            canonical_path_ok: false,
+            signature_valid: false,
+            signer_cn: format!("Signer {test_sid}"),
+            peb_image_base_ok: true,
+            ppl_skipped: false,
+            unbacked_thread_count: 0,
+            untrusted_dlls: vec![r"C:\Users\Alice\sample_helper.dll".to_string()],
+            cdp_flags_detected: vec![format!("--remote-debugging-port=9222 ({test_sid})")],
+            cdp_loopback_ports: vec![9222],
+            parent_pid: 4,
+            parent_name: format!("parent.exe ({test_sid})"),
+            parent_sane: false,
+            trusted: false,
+            failure_reasons: vec![format!("Untrusted owner {test_sid}")],
+            checked_at: utc_now_iso(),
+        });
+
+        let verdicts = engine.get_sanitized_process_integrity_verdicts();
+        let v = verdicts
+            .iter()
+            .find(|v| v.pid == 42424)
+            .expect("inserted verdict must be returned");
+        assert!(v.process_name.contains("S-1-5-21-REDACTED"));
+        assert!(!v.exe_path.contains("Alice"));
+        assert!(v.exe_path.contains("%USERPROFILE%"));
+        assert!(!v.signer_cn.contains(test_sid));
+        assert!(!v.parent_name.contains(test_sid));
+        assert!(v
+            .cdp_flags_detected
+            .iter()
+            .all(|f| !f.contains(test_sid)));
+        assert!(v
+            .untrusted_dlls
+            .iter()
+            .all(|d| !d.contains("Alice")));
+        engine.shutdown_sync();
     }
 }

@@ -425,7 +425,9 @@ mod win_os {
             winreg::enums::REG_SZ | winreg::enums::REG_EXPAND_SZ => {
                 let u16s: Vec<u16> = val
                     .bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 let end = u16s.iter().position(|&x| x == 0).unwrap_or(u16s.len());
@@ -791,11 +793,12 @@ fn score_asep_entry(
         .iter()
         .any(|m| cmd_l.contains(m));
 
-    if (in_staging_exe || in_staging_script_cmd) && !is_tracebox_internal {
-        if !(exe_l.contains("\\programdata\\") && signature_status == "VALID_SIGNED") {
-            score += 40.0;
-            reasons.push("Persistence binary executes from user-writable staging path".to_string());
-        }
+    if (in_staging_exe || in_staging_script_cmd)
+        && !is_tracebox_internal
+        && !(exe_l.contains("\\programdata\\") && signature_status == "VALID_SIGNED")
+    {
+        score += 40.0;
+        reasons.push("Persistence binary executes from user-writable staging path".to_string());
     }
 
     if signature_status == "UNSIGNED" && !is_tracebox_internal {
@@ -1152,17 +1155,17 @@ fn audit_host_hardening(
 
     let mut vbs_status = ps_data.vbs_status.unwrap_or(0);
     #[cfg(windows)]
-    if vbs_status == 0 {
-        if win_os::read_reg_u32(
+    if vbs_status == 0
+        && win_os::read_reg_u32(
             winreg::enums::HKEY_LOCAL_MACHINE,
             r"SYSTEM\CurrentControlSet\Control\DeviceGuard",
             "EnableVirtualizationBasedSecurity",
         ) == Some(1)
-        {
-            vbs_status = 1;
-        }
+    {
+        vbs_status = 1;
     }
     let vbs_running = vbs_status == 2;
+    let wdac_posture = crate::engine::byovd::audit_wdac_posture();
     let sb_vbs_passed = secure_boot_on && vbs_running;
     checks.push(HardeningCheck {
         id: "secure_boot_vbs".to_string(),
@@ -1170,13 +1173,20 @@ fn audit_host_hardening(
         category: "Firmware & Kernel".to_string(),
         passed: sb_vbs_passed,
         detail: format!(
-            "UEFI Secure Boot={}, VBS={}",
+            "UEFI Secure Boot={}, VBS={}, HVCI={}, VulnerableDriverBlocklist={}, WDAC={}",
             if secure_boot_on { "ENABLED" } else { "DISABLED" },
             if vbs_running {
                 "RUNNING (Status=2)".to_string()
             } else {
                 format!("NOT RUNNING (Status={vbs_status})")
-            }
+            },
+            if wdac_posture.hvci_enabled { "ON" } else { "OFF" },
+            if wdac_posture.vulnerable_driver_blocklist_enabled {
+                "ON"
+            } else {
+                "OFF"
+            },
+            wdac_posture.wdac_posture_status
         ),
         remediation: "Enable UEFI Secure Boot in firmware & activate Memory Integrity (VBS/HVCI) in Windows Security -> Core Isolation".to_string(),
     });
@@ -1455,8 +1465,6 @@ impl PersistenceHunter {
                 || exe_l.starts_with("c:\\program files (x86)\\")
             {
                 ("Installed Program".to_string(), "UNKNOWN")
-            } else if !exe.is_empty() {
-                ("Unknown".to_string(), "UNKNOWN")
             } else {
                 ("Unknown".to_string(), "UNKNOWN")
             };

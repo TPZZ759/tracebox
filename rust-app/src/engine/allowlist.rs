@@ -14,8 +14,21 @@ const NEVER_SUPPRESS_CATEGORIES: &[&str] = &[
     "sysmon_canary",
     "infostealer_vault_access",
     "credential_vault_access",
+    "profile99_honey_vault",
     "malwarebazaar_hit",
     "yarax_match",
+    "ja4_process_mismatch",
+    "ja4_mismatch",
+    "byovd_vulnerable_driver",
+    "crypto_clipper_hijack",
+    "cow_module_stomping",
+    "hwbp_amsi_etw",
+    "unbacked_veh_handler",
+    "sleeping_beacon",
+    "poolparty_injection",
+    "etw_call_stack_spoof",
+    "win32k_keylogger",
+    "clickfix_lure",
 ];
 
 /// File extensions that must not be misinterpreted as DNS domains when scanning
@@ -85,7 +98,7 @@ impl AllowlistInner {
             ],
             processes: vec![
                 entry(
-                    "chatgpt classic.exe",
+                    "desktop-assistant.exe",
                     "Electron V8 JIT W^X suppression",
                 ),
                 entry(
@@ -796,8 +809,8 @@ mod tests {
         let engine = AllowlistEngine::new(path.clone());
 
         assert!(engine.is_process_allowed(
-            "ChatGPT Classic.exe",
-            r"C:\Users\Analyst\AppData\Local\Programs\ChatGPT Classic\ChatGPT Classic.exe"
+            "Desktop-Assistant.exe",
+            r"C:\Users\Analyst\AppData\Local\Programs\DesktopAssistant\desktop-assistant.exe"
         ));
         assert!(engine.is_process_allowed("TRACEBOX.EXE", ""));
         assert!(!engine.is_process_allowed("stealer.exe", r"C:\Temp\stealer.exe"));
@@ -870,24 +883,25 @@ mod tests {
         assert!(engine.is_detection_suppressed(&dns_det));
         assert_eq!(engine.get_config().suppressed_count, 1);
 
-        // ChatGPT Classic V8 JIT W^X memory alert SHOULD be suppressed by process allowlist
+        // Desktop-Assistant V8 JIT W^X memory alert SHOULD be suppressed by process allowlist
         let jit_det = LiveDetection {
             det_type: "memory_injection".into(),
             category: "memory_injection".into(),
-            title: "Unbacked Non-JIT RWX Violation: ChatGPT Classic.exe (PID 999)".into(),
-            process_name: Some("ChatGPT Classic.exe".into()),
+            title: "Unbacked Non-JIT RWX Violation: Desktop-Assistant.exe (PID 999)".into(),
+            process_name: Some("Desktop-Assistant.exe".into()),
             ..Default::default()
         };
         assert!(engine.is_detection_suppressed(&jit_det));
         assert_eq!(engine.get_config().suppressed_count, 2);
 
         // Security guardrail: NEVER suppress canary_trip, sacl_canary_read,
-        // infostealer_vault_access, malwarebazaar_hit, or yarax_match even if
+        // infostealer_vault_access, profile99_honey_vault, malwarebazaar_hit, or yarax_match even if
         // they mention an allowlisted domain, IP, or process!
         for protected_cat in [
             "canary_trip",
             "sacl_canary_read",
             "infostealer_vault_access",
+            "profile99_honey_vault",
             "malwarebazaar_hit",
             "yarax_match",
         ] {
@@ -899,7 +913,7 @@ mod tests {
                 ),
                 summary: "Access touching foo.us-central1.run.app from 127.0.0.1".into(),
                 subject_id: "foo.us-central1.run.app".into(),
-                process_name: Some("chatgpt classic.exe".into()),
+                process_name: Some("desktop-assistant.exe".into()),
                 remote_ip: Some("127.0.0.1".into()),
                 details: json!({ "domain": "foo.us-central1.run.app" }),
                 ..Default::default()

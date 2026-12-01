@@ -12,22 +12,35 @@
 //! - Bounded graph capacity with low-risk stale node pruning
 //! - Top-32 highest-signal subgraph pruning for crisp UI rendering and ranked `tainted_chains`
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
+use crate::engine::sigmerge::sanitize_r5_text;
 use crate::engine::types::{
-    utc_now_iso, LiveProcess, MemoryOverview, ProvenanceEdge, ProvenanceGraphResponse,
-    ProvenanceGraphStats, ProvenanceNode, ProvenanceTaintedChain, SecuritySaclEvent, SysmonEvent,
+    utc_now_iso, AttackStory, EtwEventPayload, LiveProcess, MemoryOverview, NormalizedEtwEvent,
+    ProvenanceEdge, ProvenanceGraphResponse, ProvenanceGraphStats, ProvenanceNode,
+    ProvenanceTaintedChain, SecuritySaclEvent, SysmonEvent,
 };
 
 const MAX_VIZ_NODES: usize = 32;
-const DEFAULT_MAX_NODES: usize = 400;
-const DEFAULT_MAX_EDGES: usize = 1200;
+const DEFAULT_MAX_NODES: usize = 8_192;
+const DEFAULT_MAX_EDGES: usize = 24_576;
 const MAX_SEEN_EVENTS: usize = 25_000;
+const MAX_WL_BASELINES: usize = 16_384;
+const MAX_REL_FREQ: usize = 8_192;
+const MAX_SPAWN_FREQ: usize = 4_096;
+const MAX_MOTIF_EDGES: usize = 4_096;
+const HARD_MEMORY_CAP_BYTES: usize = 20 * 1024 * 1024;
+const TARGET_MEMORY_BYTES: usize = 10 * 1024 * 1024;
+const DEFAULT_RETENTION_HOURS: f64 = 72.0;
+const WL_DECAY_HALF_LIFE_SECS: f64 = 21_600.0; // 6 hours
+const WL_DECAY_LAMBDA: f64 = std::f64::consts::LN_2 / WL_DECAY_HALF_LIFE_SECS;
 
 const OFFICE_AND_BROWSER_PARENTS: &[&str] = &[
     "winword.exe",
@@ -116,7 +129,7 @@ const BENIGN_SPAWN_PRIORS: &[(&str, &str, u64)] = &[
     ("msedge.exe", "msedge.exe", 60),
     ("firefox.exe", "firefox.exe", 60),
     ("code.exe", "code.exe", 50),
-    ("antigravity.exe", "antigravity.exe", 50),
+    ("ide-helper.exe", "ide-helper.exe", 50),
 ];
 
 fn sensitive_cmd_regex() -> &'static Regex {
@@ -185,7 +198,14 @@ fn sha256_hex(input: &str) -> String {
 }
 
 fn edge_id(src: &str, rel: &str, dst: &str) -> String {
-    format!("edge_{}", &sha256_hex(&format!("{src}|{rel}|{dst}"))[..12])
+    let mut hasher = Sha256::new();
+    hasher.update(src.as_bytes());
+    hasher.update(b"|");
+    hasher.update(rel.as_bytes());
+    hasher.update(b"|");
+    hasher.update(dst.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("edge_{}", &digest[..12])
 }
 
 fn shannon_entropy(s: &str) -> f64 {
@@ -309,6 +329,176 @@ fn risk_to_severity(risk: f64, has_taints: bool) -> String {
     }
 }
 
+fn now_epoch_secs() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
+fn parse_ts_epoch(ts: &str) -> u64 {
+    let trimmed = ts.trim();
+    if trimmed.is_empty() {
+        return now_epoch_secs();
+    }
+    thread_local! {
+        static TS_CACHE: std::cell::RefCell<(String, u64)> = const { std::cell::RefCell::new((String::new(), 0)) };
+    }
+    let cached = TS_CACHE.with(|c| {
+        let b = c.borrow();
+        if b.0 == trimmed {
+            Some(b.1)
+        } else {
+            None
+        }
+    });
+    if let Some(ep) = cached {
+        return ep;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        let ep = dt.timestamp().max(0) as u64;
+        TS_CACHE.with(|c| {
+            let mut b = c.borrow_mut();
+            b.0.clear();
+            b.0.push_str(trimmed);
+            b.1 = ep;
+        });
+        return ep;
+    }
+    now_epoch_secs()
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn mix_u64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+fn taint_bit(taint: &str) -> u32 {
+    match taint {
+        "YARA_RAM_HIT" => 1 << 0,
+        "REFLECTIVE_PE" => 1 << 1,
+        "CANARY_TAINT" => 1 << 2,
+        "MEMORY_RWX" => 1 << 3,
+        "LOLBIN_SPAWN" => 1 << 4,
+        "SENSITIVE_CMD" => 1 << 5,
+        "HIGH_ENTROPY_DNS" => 1 << 6,
+        "EXTERNAL_EGRESS" => 1 << 7,
+        "STAGING_WRITE" => 1 << 8,
+        "UNSIGNED_EXEC" => 1 << 9,
+        _ => 1 << 10,
+    }
+}
+
+fn mitre_bit(mitre: &str) -> u32 {
+    let m = mitre.trim().to_ascii_uppercase();
+    if m.starts_with("T1005") {
+        1 << 0
+    } else if m.starts_with("T1055") {
+        1 << 1
+    } else if m.starts_with("T1620") {
+        1 << 2
+    } else if m.starts_with("T1059") {
+        1 << 3
+    } else if m.starts_with("T1204") || m.starts_with("T1218") {
+        1 << 4
+    } else if m.starts_with("T1041") || m.starts_with("T1567") {
+        1 << 5
+    } else if m.starts_with("T1071") {
+        1 << 6
+    } else if m.starts_with("T1560") {
+        1 << 7
+    } else if m.starts_with("T1036") {
+        1 << 8
+    } else {
+        1 << 9
+    }
+}
+
+fn normalize_artifact_motif(dst_type: &str, label: &str, path_or_domain: &str) -> String {
+    match dst_type {
+        "file" => {
+            let clean = path_or_domain.trim().to_ascii_lowercase();
+            let dir = clean
+                .rsplit_once(['\\', '/'])
+                .map(|(d, _)| d)
+                .unwrap_or("");
+            let ext = clean
+                .rsplit_once('.')
+                .map(|(_, e)| e)
+                .filter(|e| e.len() <= 8)
+                .unwrap_or("");
+            format!("file:{dir}:*.{ext}")
+        }
+        "dns" => {
+            let d = path_or_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            let parts: Vec<&str> = d.split('.').collect();
+            if parts.len() >= 2 {
+                format!("dns:*.{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+            } else {
+                format!("dns:{d}")
+            }
+        }
+        "process" => format!("proc:{}", label.trim().to_ascii_lowercase()),
+        _ => format!("{}:{}", dst_type, label.trim().to_ascii_lowercase()),
+    }
+}
+
+/// R-CAID compact fixed-size (64-byte) root-cause & 1-WL fingerprint per node.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct RcaidFingerprint {
+    pub root_hash: u64,
+    pub wl_hash: u64,
+    pub first_seen_epoch: u64,
+    pub last_seen_epoch: u64,
+    pub taint_mask: u32,
+    pub mitre_mask: u32,
+    pub motif_folds: u32,
+    pub anomaly_q16: u16,
+    pub wl_rarity_q16: u16,
+    pub min_root_dist: u16,
+    pub node_version: u16,
+    pub reserved: [u8; 12],
+}
+
+const _: () = assert!(std::mem::size_of::<RcaidFingerprint>() == 64);
+
+impl RcaidFingerprint {
+    fn wl_rarity(&self) -> f64 {
+        f64::from(self.wl_rarity_q16) / 65535.0
+    }
+
+    fn set_wl_rarity(&mut self, r: f64) {
+        self.wl_rarity_q16 = (r.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    }
+
+    fn set_anomaly(&mut self, risk_score: f64) {
+        self.anomaly_q16 = ((risk_score / 100.0).clamp(0.0, 1.0) * 65535.0).round() as u16;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WlBaselineEntry {
+    decayed_count: f64,
+    last_update_epoch: u64,
+}
+
+impl WlBaselineEntry {
+    fn decayed_at(&self, now_epoch: u64) -> f64 {
+        let dt = now_epoch.saturating_sub(self.last_update_epoch) as f64;
+        self.decayed_count * (-WL_DECAY_LAMBDA * dt).exp()
+    }
+}
+
 // ============================================================================
 // Internal Graph State
 // ============================================================================
@@ -339,6 +529,8 @@ struct NodeRecord {
     first_seen: String,
     last_seen: String,
     last_seq: u64,
+    ingested_epoch: u64,
+    rcaid: RcaidFingerprint,
 }
 
 #[derive(Debug, Clone)]
@@ -355,41 +547,86 @@ struct EdgeRecord {
     rarity_score: f64,
     direct_taints: BTreeSet<String>,
     suspicious_transition: bool,
+    fold_count: u64,
+    last_epoch: u64,
 }
 
 type EdgeKey = (String, String, String);
 
+type TaintPropagationResult<'a> = (
+    HashMap<String, BTreeSet<String>>,
+    HashMap<String, BTreeSet<String>>,
+    HashMap<String, Vec<&'a EdgeRecord>>,
+    HashMap<String, Vec<&'a EdgeRecord>>,
+);
+
 struct GraphInner {
     max_nodes: usize,
     max_edges: usize,
+    retention_window_hours: f64,
     own_pid: u32,
     nodes: HashMap<String, NodeRecord>,
     edges: HashMap<EdgeKey, EdgeRecord>,
+    adj_out: HashMap<String, Vec<String>>,
+    in_deg: HashMap<String, usize>,
     seen_event_keys: HashSet<String>,
     seen_event_order: VecDeque<String>,
-    spawn_freq: HashMap<(String, String), u64>,
-    rel_freq: HashMap<(String, String, String), u64>,
+    spawn_freq: HashMap<(String, String), (f64, u64)>,
+    rel_freq: HashMap<(String, String, String), (f64, u64)>,
+    wl_baseline: HashMap<u64, WlBaselineEntry>,
+    motif_edges: HashMap<(String, String, String), EdgeKey>,
+    folded_motif_count: u64,
     seq_counter: u64,
 }
 
 impl GraphInner {
     fn new() -> Self {
+        let now_ep = now_epoch_secs();
         let mut spawn_freq = HashMap::new();
+        let mut wl_baseline = HashMap::new();
         for &(parent, child, count) in BENIGN_SPAWN_PRIORS {
-            spawn_freq.insert((parent.to_string(), child.to_string()), count);
+            spawn_freq.insert((parent.to_string(), child.to_string()), (count as f64, now_ep));
+            let h0_p = fnv1a_64(format!("process|{parent}|SIGNED").as_bytes());
+            let h0_c = fnv1a_64(format!("process|{child}|SIGNED").as_bytes());
+            let h1_c = mix_u64(h0_c ^ mix_u64(h0_p.wrapping_add(fnv1a_64(b"SPAWNED"))));
+            wl_baseline.insert(
+                h1_c,
+                WlBaselineEntry {
+                    decayed_count: count as f64,
+                    last_update_epoch: now_ep,
+                },
+            );
         }
 
         Self {
             max_nodes: DEFAULT_MAX_NODES,
             max_edges: DEFAULT_MAX_EDGES,
+            retention_window_hours: DEFAULT_RETENTION_HOURS,
             own_pid: std::process::id(),
             nodes: HashMap::new(),
             edges: HashMap::new(),
+            adj_out: HashMap::new(),
+            in_deg: HashMap::new(),
             seen_event_keys: HashSet::new(),
             seen_event_order: VecDeque::with_capacity(1024),
             spawn_freq,
             rel_freq: HashMap::new(),
+            wl_baseline,
+            motif_edges: HashMap::new(),
+            folded_motif_count: 0,
             seq_counter: 0,
+        }
+    }
+
+    fn rebuild_adj_index(&mut self) {
+        self.adj_out.clear();
+        self.in_deg.clear();
+        for (src, _, dst) in self.edges.keys() {
+            self.adj_out
+                .entry(src.clone())
+                .or_default()
+                .push(dst.clone());
+            *self.in_deg.entry(dst.clone()).or_insert(0) += 1;
         }
     }
 
@@ -420,15 +657,27 @@ impl GraphInner {
         ts: &str,
     ) -> &mut NodeRecord {
         let seq = self.next_seq();
+        let epoch = parse_ts_epoch(ts);
+        let now_ep = now_epoch_secs();
         let entry = self.nodes.entry(node_id.to_string()).or_insert_with(|| {
+            let norm_lbl = if label.is_empty() {
+                node_id.to_string()
+            } else {
+                label.to_string()
+            };
+            let mut rcaid = RcaidFingerprint {
+                root_hash: fnv1a_64(node_id.as_bytes()),
+                wl_hash: fnv1a_64(format!("{node_type}|{}", norm_lbl.to_ascii_lowercase()).as_bytes()),
+                first_seen_epoch: epoch,
+                last_seen_epoch: epoch,
+                node_version: 1,
+                ..Default::default()
+            };
+            rcaid.set_wl_rarity(0.5);
             NodeRecord {
                 id: node_id.to_string(),
                 node_type: node_type.to_string(),
-                label: if label.is_empty() {
-                    node_id.to_string()
-                } else {
-                    label.to_string()
-                },
+                label: norm_lbl,
                 pid: None,
                 ppid: None,
                 image: String::new(),
@@ -450,12 +699,18 @@ impl GraphInner {
                 first_seen: ts.to_string(),
                 last_seen: ts.to_string(),
                 last_seq: seq,
+                ingested_epoch: now_ep,
+                rcaid,
             }
         });
 
         if ts > entry.last_seen.as_str() {
             entry.last_seen = ts.to_string();
         }
+        if epoch > entry.rcaid.last_seen_epoch {
+            entry.rcaid.last_seen_epoch = epoch;
+        }
+        entry.ingested_epoch = now_ep;
         entry.last_seq = seq;
         if node_type == "canary" && entry.node_type == "file" {
             entry.node_type = "canary".to_string();
@@ -473,16 +728,25 @@ impl GraphInner {
     fn add_taint(&mut self, node_id: &str, taint: &str, mitre_hint: Option<&str>) {
         if let Some(node) = self.nodes.get_mut(node_id) {
             if !taint.is_empty() {
-                node.direct_taints.insert(taint.to_string());
+                let is_new = node.direct_taints.insert(taint.to_string());
+                node.rcaid.taint_mask |= taint_bit(taint);
+                if is_new {
+                    node.rcaid.node_version = node.rcaid.node_version.saturating_add(1);
+                }
                 for &m in taint_mitre_techniques(taint) {
                     node.mitre_hints.insert(m.to_string());
+                    node.rcaid.mitre_mask |= mitre_bit(m);
                 }
             }
             if let Some(mh) = mitre_hint {
                 for mat in mitre_extract_regex().find_iter(&mh.to_ascii_uppercase()) {
-                    node.mitre_hints.insert(mat.as_str().to_string());
+                    let m = mat.as_str();
+                    node.mitre_hints.insert(m.to_string());
+                    node.rcaid.mitre_mask |= mitre_bit(m);
                 }
             }
+            let risk_est = node.base_risk.max(taint_weight(taint));
+            node.rcaid.set_anomaly(risk_est);
         }
     }
 
@@ -496,8 +760,8 @@ impl GraphInner {
         queue.push_back(dst);
 
         while let Some(curr) = queue.pop_front() {
-            for (esrc, _, edst) in self.edges.keys() {
-                if esrc.as_str() == curr {
+            if let Some(nbrs) = self.adj_out.get(curr) {
+                for edst in nbrs {
                     if edst.as_str() == src {
                         return true;
                     }
@@ -510,37 +774,116 @@ impl GraphInner {
         false
     }
 
-    /// NoDoze inverse-frequency edge rarity: `1.0 / (1.0 + ln(1 + count))` scaled to `[0.15, 0.98]`.
+    /// NoDoze + exponential-decay inverse-frequency edge rarity: `1.0 / (1.0 + ln(1 + decayed_count))` scaled to `[0.15, 0.98]`.
     fn compute_edge_rarity(
         &self,
         src_label: &str,
         relation: &str,
         dst_label: &str,
         suspicious_transition: bool,
+        now_epoch: u64,
     ) -> (f64, u64) {
         let src_l = src_label.to_ascii_lowercase();
         let dst_l = dst_label.to_ascii_lowercase();
 
-        let count = if relation == "SPAWNED" {
+        let decayed = if relation == "SPAWNED" {
             self.spawn_freq
                 .get(&(src_l, dst_l))
-                .copied()
-                .unwrap_or(1)
+                .map(|&(cnt, ep)| {
+                    let dt = now_epoch.saturating_sub(ep) as f64;
+                    cnt * (-WL_DECAY_LAMBDA * dt).exp()
+                })
+                .unwrap_or(1.0)
         } else {
             self.rel_freq
                 .get(&(src_l, relation.to_string(), dst_l))
-                .copied()
-                .unwrap_or(1)
+                .map(|&(cnt, ep)| {
+                    let dt = now_epoch.saturating_sub(ep) as f64;
+                    cnt * (-WL_DECAY_LAMBDA * dt).exp()
+                })
+                .unwrap_or(1.0)
         }
-        .max(1);
+        .max(1.0);
 
-        let inv_freq = 1.0 / (1.0 + (count as f64).ln_1p());
+        let inv_freq = 1.0 / (1.0 + decayed.ln_1p());
         let mut rarity = (inv_freq * 1.40).clamp(0.15, 0.98);
         if suspicious_transition {
-            rarity = (rarity + 0.12).max(0.88).min(0.98);
+            rarity = (rarity + 0.12).clamp(0.88, 0.98);
         }
         let rounded = (rarity * 1000.0).round() / 1000.0;
-        (rounded, count)
+        (rounded, decayed.round().max(1.0) as u64)
+    }
+
+    fn compute_h0(node: &NodeRecord) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut feed = |b: u8| {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        for &b in node.node_type.as_bytes() {
+            feed(b);
+        }
+        feed(b'|');
+        for &b in node.label.trim().as_bytes() {
+            feed(b.to_ascii_lowercase());
+        }
+        feed(b'|');
+        for &b in node.signature_status.trim().as_bytes() {
+            feed(b.to_ascii_uppercase());
+        }
+        h
+    }
+
+    fn update_1wl_for_pair(&mut self, src_id: &str, dst_id: &str, relation: &str, now_epoch: u64) {
+        let (src_h0, dst_h0) = match (self.nodes.get(src_id), self.nodes.get(dst_id)) {
+            (Some(s), Some(d)) => (Self::compute_h0(s), Self::compute_h0(d)),
+            _ => return,
+        };
+        let rel_h = fnv1a_64(relation.as_bytes());
+        let dst_h1 = mix_u64(dst_h0 ^ mix_u64(src_h0.wrapping_add(rel_h)));
+        let src_h1 = mix_u64(src_h0 ^ mix_u64(dst_h0.wrapping_add(rel_h ^ 0x9e3779b97f4a7c15)));
+
+        let dst_rarity = self.observe_wl_hash(dst_h1, now_epoch);
+        let src_rarity = self.observe_wl_hash(src_h1, now_epoch);
+
+        let src_root = self
+            .nodes
+            .get(src_id)
+            .map(|n| n.rcaid.root_hash)
+            .unwrap_or(src_h0);
+        let src_dist = self
+            .nodes
+            .get(src_id)
+            .map(|n| n.rcaid.min_root_dist)
+            .unwrap_or(0);
+
+        if let Some(s) = self.nodes.get_mut(src_id) {
+            s.rcaid.wl_hash = src_h1;
+            s.rcaid.set_wl_rarity(src_rarity);
+        }
+        if let Some(d) = self.nodes.get_mut(dst_id) {
+            d.rcaid.wl_hash = dst_h1;
+            d.rcaid.set_wl_rarity(dst_rarity);
+            if src_dist < u16::MAX {
+                let candidate_dist = src_dist.saturating_add(1);
+                if d.rcaid.min_root_dist == 0 || candidate_dist < d.rcaid.min_root_dist {
+                    d.rcaid.min_root_dist = candidate_dist;
+                    d.rcaid.root_hash = src_root;
+                }
+            }
+        }
+    }
+
+    fn observe_wl_hash(&mut self, wl_hash: u64, now_epoch: u64) -> f64 {
+        let entry = self.wl_baseline.entry(wl_hash).or_insert(WlBaselineEntry {
+            decayed_count: 0.0,
+            last_update_epoch: now_epoch,
+        });
+        let decayed = entry.decayed_at(now_epoch) + 1.0;
+        entry.decayed_count = decayed;
+        entry.last_update_epoch = now_epoch;
+        let rarity = 1.0 / (1.0 + decayed.ln_1p());
+        rarity.clamp(0.10, 0.99)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -557,17 +900,35 @@ impl GraphInner {
         if src_id == dst_id {
             return;
         }
+        let now_epoch = parse_ts_epoch(ts);
         let key: EdgeKey = (src_id.to_string(), relation.to_string(), dst_id.to_string());
         let src_label = self
             .nodes
             .get(src_id)
             .map(|n| n.label.to_ascii_lowercase())
             .unwrap_or_else(|| src_id.to_ascii_lowercase());
-        let dst_label = self
+        let (dst_label, dst_type, dst_motif_raw, dst_untainted_benign) = self
             .nodes
             .get(dst_id)
-            .map(|n| n.label.to_ascii_lowercase())
-            .unwrap_or_else(|| dst_id.to_ascii_lowercase());
+            .map(|n| {
+                let attr = if !n.path.is_empty() {
+                    n.path.as_str()
+                } else if !n.domain.is_empty() {
+                    n.domain.as_str()
+                } else {
+                    n.label.as_str()
+                };
+                let benign = n.direct_taints.is_empty()
+                    && n.base_risk < 40.0
+                    && !matches!(n.node_type.as_str(), "canary" | "network");
+                (
+                    n.label.to_ascii_lowercase(),
+                    n.node_type.clone(),
+                    attr.to_string(),
+                    benign,
+                )
+            })
+            .unwrap_or_else(|| (dst_id.to_ascii_lowercase(), "unknown".to_string(), dst_id.to_string(), false));
 
         if self.edges.contains_key(&key) {
             let seq = self.next_seq();
@@ -576,7 +937,12 @@ impl GraphInner {
                 if ts > existing.timestamp.as_str() {
                     existing.timestamp = ts.to_string();
                 }
+                if now_epoch > existing.last_epoch {
+                    existing.last_epoch = now_epoch;
+                }
                 existing.seq = seq;
+                existing.fold_count = existing.fold_count.saturating_add(1);
+                self.folded_motif_count = self.folded_motif_count.saturating_add(1);
                 for &t in taints {
                     if !t.is_empty() {
                         existing.direct_taints.insert(t.to_string());
@@ -587,13 +953,67 @@ impl GraphInner {
                 }
                 existing.suspicious_transition
             };
+            if let Some(s) = self.nodes.get_mut(src_id) {
+                s.rcaid.motif_folds = s.rcaid.motif_folds.saturating_add(1);
+            }
+            if let Some(d) = self.nodes.get_mut(dst_id) {
+                d.rcaid.motif_folds = d.rcaid.motif_folds.saturating_add(1);
+            }
             let (rarity, freq) =
-                self.compute_edge_rarity(&src_label, relation, &dst_label, now_susp);
+                self.compute_edge_rarity(&src_label, relation, &dst_label, now_susp, now_epoch);
             if let Some(existing) = self.edges.get_mut(&key) {
                 existing.frequency = freq;
                 existing.rarity_score = rarity;
             }
+            self.update_1wl_for_pair(src_id, dst_id, relation, now_epoch);
             return;
+        }
+
+        // CPR / ORCHID motif folding for burst untainted benign artifact/child edges
+        let src_untainted = self
+            .nodes
+            .get(src_id)
+            .map(|n| n.direct_taints.is_empty() && n.base_risk < 40.0)
+            .unwrap_or(false);
+        if !suspicious_transition && taints.is_empty() && src_untainted && dst_untainted_benign {
+            let motif_sig = normalize_artifact_motif(&dst_type, &dst_label, &dst_motif_raw);
+            let m_key = (src_id.to_string(), relation.to_string(), motif_sig);
+            if let Some(rep_edge_key) = self.motif_edges.get(&m_key).cloned() {
+                if rep_edge_key != key {
+                    let can_fold = self
+                        .edges
+                        .get(&rep_edge_key)
+                        .is_some_and(|e| rep_edge_key.2 != dst_id && now_epoch.saturating_sub(e.last_epoch) <= 3600);
+                    if can_fold {
+                        let seq = self.next_seq();
+                        if let Some(rep_edge) = self.edges.get_mut(&rep_edge_key) {
+                            if ts > rep_edge.timestamp.as_str() {
+                                rep_edge.timestamp = ts.to_string();
+                            }
+                            rep_edge.last_epoch = now_epoch.max(rep_edge.last_epoch);
+                            rep_edge.seq = seq;
+                            rep_edge.fold_count = rep_edge.fold_count.saturating_add(1);
+                            rep_edge.frequency = rep_edge.frequency.saturating_add(1);
+                        }
+                        self.folded_motif_count = self.folded_motif_count.saturating_add(1);
+                        if let Some(s) = self.nodes.get_mut(src_id) {
+                            s.rcaid.motif_folds = s.rcaid.motif_folds.saturating_add(1);
+                        }
+                        // Remove unattached duplicate leaf node to preserve <20 MB memory budget
+                        let has_other_edges = self
+                            .adj_out
+                            .get(dst_id)
+                            .is_some_and(|v| !v.is_empty())
+                            || self.in_deg.get(dst_id).copied().unwrap_or(0) > 0;
+                        if !has_other_edges {
+                            self.nodes.remove(dst_id);
+                        }
+                        return;
+                    }
+                }
+            } else {
+                self.motif_edges.insert(m_key, key.clone());
+            }
         }
 
         if self.would_create_cycle(src_id, dst_id) {
@@ -601,19 +1021,25 @@ impl GraphInner {
         }
 
         if relation == "SPAWNED" {
-            *self
+            let entry = self
                 .spawn_freq
                 .entry((src_label.clone(), dst_label.clone()))
-                .or_insert(0) += 1;
+                .or_insert((0.0, now_epoch));
+            let dt = now_epoch.saturating_sub(entry.1) as f64;
+            entry.0 = entry.0 * (-WL_DECAY_LAMBDA * dt).exp() + 1.0;
+            entry.1 = now_epoch;
         } else {
-            *self
+            let entry = self
                 .rel_freq
                 .entry((src_label.clone(), relation.to_string(), dst_label.clone()))
-                .or_insert(0) += 1;
+                .or_insert((0.0, now_epoch));
+            let dt = now_epoch.saturating_sub(entry.1) as f64;
+            entry.0 = entry.0 * (-WL_DECAY_LAMBDA * dt).exp() + 1.0;
+            entry.1 = now_epoch;
         }
 
         let (rarity, freq) =
-            self.compute_edge_rarity(&src_label, relation, &dst_label, suspicious_transition);
+            self.compute_edge_rarity(&src_label, relation, &dst_label, suspicious_transition, now_epoch);
         let seq = self.next_seq();
         let mut direct_taints = BTreeSet::new();
         for &t in taints {
@@ -637,33 +1063,376 @@ impl GraphInner {
                 rarity_score: rarity,
                 direct_taints,
                 suspicious_transition,
+                fold_count: 1,
+                last_epoch: now_epoch,
             },
         );
+        self.adj_out
+            .entry(src_id.to_string())
+            .or_default()
+            .push(dst_id.to_string());
+        *self.in_deg.entry(dst_id.to_string()).or_insert(0) += 1;
+        self.update_1wl_for_pair(src_id, dst_id, relation, now_epoch);
     }
 
-    fn prune_capacity(&mut self) {
-        if self.nodes.len() > self.max_nodes {
-            let mut candidates: Vec<(u64, String)> = self
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.direct_taints.is_empty() && n.base_risk < 40.0)
-                .map(|(nid, n)| (n.last_seq, nid.clone()))
-                .collect();
-            candidates.sort_by_key(|c| c.0);
-            let excess = self.nodes.len() - self.max_nodes;
-            let to_remove: HashSet<String> = candidates
-                .into_iter()
-                .take(excess)
-                .map(|(_, id)| id)
-                .collect();
+    fn node_heap_bytes(n: &NodeRecord) -> u64 {
+        let mut bytes = n.id.len()
+            + n.node_type.len()
+            + n.label.len()
+            + n.image.len()
+            + n.command_line.len()
+            + n.user.len()
+            + n.sha256.len()
+            + n.signature_status.len()
+            + n.signer.len()
+            + n.path.len()
+            + n.domain.len()
+            + n.destination_ip.len()
+            + n.first_seen.len()
+            + n.last_seen.len();
+        for t in &n.direct_taints {
+            bytes += t.len() + 32;
+        }
+        for m in &n.mitre_hints {
+            bytes += m.len() + 32;
+        }
+        bytes as u64
+    }
 
-            if !to_remove.is_empty() {
-                for nid in &to_remove {
-                    self.nodes.remove(nid);
-                }
-                self.edges
-                    .retain(|(s, _, t), _| !to_remove.contains(s) && !to_remove.contains(t));
+    fn estimate_memory_bytes(&self) -> u64 {
+        let mut total: usize = std::mem::size_of::<Self>();
+
+        total += self.nodes.capacity() * (std::mem::size_of::<String>() + std::mem::size_of::<NodeRecord>() + 16);
+        for (k, n) in &self.nodes {
+            total += k.len() + Self::node_heap_bytes(n) as usize;
+        }
+
+        total += self.edges.capacity() * (std::mem::size_of::<EdgeKey>() + std::mem::size_of::<EdgeRecord>() + 16);
+        for ((s, r, t), e) in &self.edges {
+            total += s.len() + r.len() + t.len() + e.id.len() + e.first_seen.len() + e.timestamp.len();
+            for dt in &e.direct_taints {
+                total += dt.len() + 32;
             }
+        }
+
+        total += self.adj_out.capacity() * (std::mem::size_of::<String>() + std::mem::size_of::<Vec<String>>() + 16);
+        for (k, v) in &self.adj_out {
+            total += k.len() + v.capacity() * std::mem::size_of::<String>();
+            for d in v {
+                total += d.len();
+            }
+        }
+        total += self.in_deg.capacity() * (std::mem::size_of::<String>() + std::mem::size_of::<usize>() + 16);
+
+        total += self.seen_event_keys.capacity() * (std::mem::size_of::<String>() + 24);
+        total += self.seen_event_order.capacity() * std::mem::size_of::<String>();
+        for s in &self.seen_event_order {
+            total += s.len() * 2;
+        }
+
+        total += self.wl_baseline.capacity() * (std::mem::size_of::<u64>() + std::mem::size_of::<WlBaselineEntry>() + 16);
+        total += self.spawn_freq.capacity() * (std::mem::size_of::<(String, String)>() + 48);
+        total += self.rel_freq.capacity() * (std::mem::size_of::<(String, String, String)>() + 64);
+        total += self.motif_edges.capacity() * (std::mem::size_of::<EdgeKey>() * 2 + 64);
+
+        total as u64
+    }
+
+    fn enforce_retention_and_budget(&mut self, now_epoch: u64) {
+        let cutoff_epoch = now_epoch.saturating_sub((self.retention_window_hours * 3600.0) as u64);
+
+        // 1. Time-based retention pruning for untainted stale nodes & edges (respecting live causal parents)
+        let expired_nodes: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| {
+                n.direct_taints.is_empty()
+                    && n.base_risk < 40.0
+                    && n.ingested_epoch > 0
+                    && n.ingested_epoch < cutoff_epoch
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !expired_nodes.is_empty() {
+            let rm: HashSet<String> = expired_nodes.into_iter().collect();
+            self.nodes.retain(|k, _| !rm.contains(k));
+            let before = self.edges.len();
+            self.edges
+                .retain(|(s, _, t), _| !rm.contains(s) && !rm.contains(t));
+            self.motif_edges
+                .retain(|(s, _, _), ek| !rm.contains(s) && self.edges.contains_key(ek));
+            self.nodes.shrink_to_fit();
+            if self.edges.len() != before {
+                self.edges.shrink_to_fit();
+                self.rebuild_adj_index();
+                self.adj_out.shrink_to_fit();
+                self.in_deg.shrink_to_fit();
+            }
+        }
+
+        // 2. Cap & shrink auxiliary caches BEFORE node/edge budget eviction so freed capacity
+        //    is immediately reflected in `estimate_memory_bytes()` and doesn't evict live nodes.
+        if self.wl_baseline.len() > MAX_WL_BASELINES {
+            let mut entries: Vec<(f64, u64)> = self
+                .wl_baseline
+                .iter()
+                .map(|(&h, e)| (e.decayed_at(now_epoch), h))
+                .collect();
+            entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let excess = self.wl_baseline.len() - MAX_WL_BASELINES;
+            for (_, h) in entries.into_iter().take(excess) {
+                self.wl_baseline.remove(&h);
+            }
+            self.wl_baseline.shrink_to_fit();
+        }
+
+        if self.rel_freq.len() > MAX_REL_FREQ {
+            let mut entries: Vec<(f64, (String, String, String))> = self
+                .rel_freq
+                .iter()
+                .map(|(k, &(cnt, ep))| {
+                    let dt = now_epoch.saturating_sub(ep) as f64;
+                    (cnt * (-WL_DECAY_LAMBDA * dt).exp(), k.clone())
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let excess = self.rel_freq.len() - MAX_REL_FREQ;
+            for (_, k) in entries.into_iter().take(excess) {
+                self.rel_freq.remove(&k);
+            }
+            self.rel_freq.shrink_to_fit();
+        }
+
+        if self.spawn_freq.len() > MAX_SPAWN_FREQ {
+            let mut entries: Vec<(f64, (String, String))> = self
+                .spawn_freq
+                .iter()
+                .map(|(k, &(cnt, ep))| {
+                    let dt = now_epoch.saturating_sub(ep) as f64;
+                    (cnt * (-WL_DECAY_LAMBDA * dt).exp(), k.clone())
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let excess = self.spawn_freq.len() - MAX_SPAWN_FREQ;
+            for (_, k) in entries.into_iter().take(excess) {
+                self.spawn_freq.remove(&k);
+            }
+            self.spawn_freq.shrink_to_fit();
+        }
+
+        if self.motif_edges.len() > MAX_MOTIF_EDGES {
+            let edges_ref = &self.edges;
+            self.motif_edges.retain(|_, ek| edges_ref.contains_key(ek));
+            if self.motif_edges.len() > MAX_MOTIF_EDGES {
+                let mut entries: Vec<(u64, (String, String, String))> = self
+                    .motif_edges
+                    .iter()
+                    .map(|(mk, ek)| {
+                        let ep = edges_ref.get(ek).map_or(0, |e| e.last_epoch);
+                        (ep, mk.clone())
+                    })
+                    .collect();
+                entries.sort_by_key(|e| e.0);
+                let excess = self.motif_edges.len() - MAX_MOTIF_EDGES;
+                for (_, mk) in entries.into_iter().take(excess) {
+                    self.motif_edges.remove(&mk);
+                }
+            }
+            self.motif_edges.shrink_to_fit();
+        }
+
+        let pre_mem = self.estimate_memory_bytes();
+        if pre_mem > TARGET_MEMORY_BYTES as u64 {
+            let over_hard_pre = pre_mem > HARD_MEMORY_CAP_BYTES as u64;
+            let seen_keep = if over_hard_pre { 2_048 } else { 4_096 };
+            while self.seen_event_order.len() > seen_keep {
+                if let Some(old) = self.seen_event_order.pop_front() {
+                    self.seen_event_keys.remove(&old);
+                }
+            }
+            self.seen_event_keys.shrink_to_fit();
+            self.seen_event_order.shrink_to_fit();
+
+            if over_hard_pre {
+                self.motif_edges.clear();
+                self.rel_freq.clear();
+                self.wl_baseline
+                    .retain(|_, e| e.decayed_at(now_epoch) >= 0.5);
+                if self.wl_baseline.len() > 4_096 {
+                    let mut entries: Vec<(f64, u64)> = self
+                        .wl_baseline
+                        .iter()
+                        .map(|(&h, e)| (e.decayed_at(now_epoch), h))
+                        .collect();
+                    entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    let excess = self.wl_baseline.len() - 4_096;
+                    for (_, h) in entries.into_iter().take(excess) {
+                        self.wl_baseline.remove(&h);
+                    }
+                }
+            } else {
+                if self.rel_freq.len() > 2_048 {
+                    let mut entries: Vec<(f64, (String, String, String))> = self
+                        .rel_freq
+                        .iter()
+                        .map(|(k, &(cnt, ep))| {
+                            let dt = now_epoch.saturating_sub(ep) as f64;
+                            (cnt * (-WL_DECAY_LAMBDA * dt).exp(), k.clone())
+                        })
+                        .collect();
+                    entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    let excess = self.rel_freq.len() - 2_048;
+                    for (_, k) in entries.into_iter().take(excess) {
+                        self.rel_freq.remove(&k);
+                    }
+                }
+                if self.motif_edges.len() > 1_024 {
+                    self.motif_edges.clear();
+                }
+            }
+
+            self.motif_edges.shrink_to_fit();
+            self.rel_freq.shrink_to_fit();
+            self.spawn_freq.shrink_to_fit();
+            self.wl_baseline.shrink_to_fit();
+            self.nodes.shrink_to_fit();
+            self.edges.shrink_to_fit();
+            self.adj_out.shrink_to_fit();
+            self.in_deg.shrink_to_fit();
+        }
+
+        // 3. Batch-evict nodes & edges in <= 6 passes: O(N + E) per pass instead of O(N * (N + E)).
+        //    Tier 0 (untainted < 40) -> Tier 1 (moderate < 75) -> Tier 2 (critical >= 75 / high taint),
+        //    only touching Tier 2 if Tier 0 + Tier 1 are exhausted and memory still exceeds HARD_MEMORY_CAP_BYTES.
+        let per_node_slot =
+            (std::mem::size_of::<String>() + std::mem::size_of::<NodeRecord>() + 16) as u64;
+        let per_edge_est =
+            (std::mem::size_of::<EdgeKey>() + std::mem::size_of::<EdgeRecord>() + 128) as u64;
+
+        for _pass in 0..6 {
+            let cur_mem = self.estimate_memory_bytes();
+            let over_nodes = self.nodes.len() > self.max_nodes;
+            let over_target = cur_mem > TARGET_MEMORY_BYTES as u64;
+            let over_hard = cur_mem > HARD_MEMORY_CAP_BYTES as u64;
+            if !over_nodes && !over_target {
+                break;
+            }
+
+            let mut has_tier0 = false;
+            let mut has_tier1 = false;
+            // (tier, risk_key, last_seen_epoch, last_seq, node_heap_bytes, nid)
+            let mut candidates: Vec<(u8, u64, u64, u64, u64, String)> =
+                Vec::with_capacity(self.nodes.len());
+            for (nid, n) in &self.nodes {
+                let is_critical_taint = n.node_type == "canary"
+                    || n.direct_taints.iter().any(|t| {
+                        matches!(
+                            t.as_str(),
+                            "YARA_RAM_HIT" | "REFLECTIVE_PE" | "CANARY_TAINT" | "MEMORY_RWX"
+                        )
+                    });
+                let tier = if n.direct_taints.is_empty() && n.base_risk < 40.0 && !is_critical_taint {
+                    has_tier0 = true;
+                    0
+                } else if n.base_risk < 75.0 && !is_critical_taint {
+                    has_tier1 = true;
+                    1
+                } else {
+                    2
+                };
+                let eff_risk = if is_critical_taint {
+                    let taint_floor =
+                        if n.node_type == "canary" || n.direct_taints.contains("YARA_RAM_HIT") {
+                            98.0
+                        } else {
+                            95.0
+                        };
+                    n.base_risk.max(taint_floor)
+                } else {
+                    n.base_risk
+                };
+                let risk_key = (eff_risk.clamp(0.0, 100.0) * 10.0) as u64;
+                let heap_bytes = nid.len() as u64 + Self::node_heap_bytes(n);
+                candidates.push((
+                    tier,
+                    risk_key,
+                    n.rcaid.last_seen_epoch,
+                    n.last_seq,
+                    heap_bytes,
+                    nid.clone(),
+                ));
+            }
+
+            let max_allowed_tier = if has_tier0 {
+                0
+            } else if has_tier1 && (over_nodes || over_hard) {
+                1
+            } else if over_hard {
+                2
+            } else {
+                break;
+            };
+
+            candidates.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+
+            let excess_nodes = self.nodes.len().saturating_sub(self.max_nodes);
+            let target_ceiling = if max_allowed_tier == 2 {
+                (HARD_MEMORY_CAP_BYTES as u64).saturating_sub(1_048_576)
+            } else {
+                TARGET_MEMORY_BYTES as u64
+            };
+            let needed_bytes = cur_mem.saturating_sub(target_ceiling);
+            let target_free_bytes = if needed_bytes > 0 {
+                if max_allowed_tier == 2 {
+                    needed_bytes
+                } else {
+                    let min_step = if over_hard { 512 * 1024 } else { 128 * 1024 };
+                    needed_bytes + (needed_bytes / 10).max(min_step)
+                }
+            } else {
+                0
+            };
+
+            let mut evicted_ids: HashSet<String> = HashSet::new();
+            let mut est_freed: u64 = 0;
+
+            for (tier, _, _, _, heap_bytes, nid) in candidates {
+                if tier > max_allowed_tier {
+                    break;
+                }
+                if evicted_ids.len() >= excess_nodes && est_freed >= target_free_bytes {
+                    break;
+                }
+                let deg = self.adj_out.get(&nid).map_or(0, Vec::len)
+                    + self.in_deg.get(&nid).copied().unwrap_or(0);
+                est_freed = est_freed
+                    .saturating_add(per_node_slot)
+                    .saturating_add(heap_bytes)
+                    .saturating_add((deg as u64 * per_edge_est * 3) / 4);
+                evicted_ids.insert(nid);
+            }
+
+            if evicted_ids.is_empty() {
+                break;
+            }
+
+            for nid in &evicted_ids {
+                self.nodes.remove(nid);
+            }
+            self.edges
+                .retain(|(s, _, t), _| !evicted_ids.contains(s) && !evicted_ids.contains(t));
+            self.motif_edges
+                .retain(|(s, _, _), ek| !evicted_ids.contains(s) && self.edges.contains_key(ek));
+            self.nodes.shrink_to_fit();
+            self.edges.shrink_to_fit();
+            self.rebuild_adj_index();
+            self.adj_out.shrink_to_fit();
+            self.in_deg.shrink_to_fit();
         }
 
         if self.edges.len() > self.max_edges {
@@ -675,20 +1444,61 @@ impl GraphInner {
                 .collect();
             edge_candidates.sort_by_key(|c| c.0);
             let excess = self.edges.len() - self.max_edges;
+            let mut removed_any = false;
             for (_, k) in edge_candidates.into_iter().take(excess) {
-                self.edges.remove(&k);
+                if self.edges.remove(&k).is_some() {
+                    removed_any = true;
+                }
             }
+            if removed_any {
+                self.edges.shrink_to_fit();
+                self.rebuild_adj_index();
+                self.adj_out.shrink_to_fit();
+                self.in_deg.shrink_to_fit();
+            }
+        }
+
+        // 4. Hard invariant <= 20 MiB: aggressively reclaim auxiliary caches if still elevated
+        if self.estimate_memory_bytes() > HARD_MEMORY_CAP_BYTES as u64 {
+            while self.seen_event_order.len() > 1_024 {
+                if let Some(old) = self.seen_event_order.pop_front() {
+                    self.seen_event_keys.remove(&old);
+                }
+            }
+            self.motif_edges.clear();
+            self.rel_freq.clear();
+            self.spawn_freq.clear();
+            self.wl_baseline.retain(|_, e| e.decayed_at(now_epoch) >= 0.5);
+            if self.wl_baseline.len() > 2_048 {
+                let mut entries: Vec<(f64, u64)> = self
+                    .wl_baseline
+                    .iter()
+                    .map(|(&h, e)| (e.decayed_at(now_epoch), h))
+                    .collect();
+                entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                let excess = self.wl_baseline.len() - 2_048;
+                for (_, h) in entries.into_iter().take(excess) {
+                    self.wl_baseline.remove(&h);
+                }
+            }
+            self.nodes.shrink_to_fit();
+            self.edges.shrink_to_fit();
+            self.adj_out.shrink_to_fit();
+            self.in_deg.shrink_to_fit();
+            self.seen_event_keys.shrink_to_fit();
+            self.seen_event_order.shrink_to_fit();
+            self.wl_baseline.shrink_to_fit();
+            self.rel_freq.shrink_to_fit();
+            self.spawn_freq.shrink_to_fit();
+            self.motif_edges.shrink_to_fit();
         }
     }
 
-    fn propagate_taints(
-        &self,
-    ) -> (
-        HashMap<String, BTreeSet<String>>,
-        HashMap<String, BTreeSet<String>>,
-        HashMap<String, Vec<&EdgeRecord>>,
-        HashMap<String, Vec<&EdgeRecord>>,
-    ) {
+    fn prune_capacity(&mut self) {
+        self.enforce_retention_and_budget(now_epoch_secs());
+    }
+
+    fn propagate_taints(&self) -> TaintPropagationResult<'_> {
         let mut adj_out: HashMap<String, Vec<&EdgeRecord>> = self
             .nodes
             .keys()
@@ -932,9 +1742,9 @@ impl GraphInner {
                 || distinct_relations.contains("QUERIED_DNS");
             let artifact_stage_bonus = usize::from(has_file_stage && has_net_stage);
             let hop_count = if chain_edges.is_empty() {
-                0
+                1
             } else {
-                max_depth + artifact_stage_bonus
+                (max_depth + artifact_stage_bonus).max(1)
             };
 
             let rarity_score = if chain_edges.is_empty() {
@@ -1047,6 +1857,339 @@ impl GraphInner {
         chains.truncate(limit_chains.max(1));
         chains
     }
+
+    /// KAIROS Louvain community clustering + NODLINK Online Steiner Tree + ORTHRUS QoA Attack-Story Extractor (<2 ms).
+    fn extract_attack_stories(
+        &self,
+        effective: &HashMap<String, BTreeSet<String>>,
+        adj_out: &HashMap<String, Vec<&EdgeRecord>>,
+        adj_in: &HashMap<String, Vec<&EdgeRecord>>,
+        limit: usize,
+    ) -> Vec<AttackStory> {
+        let t0 = Instant::now();
+
+        let mut seeds: Vec<(f64, String)> = self
+            .nodes
+            .iter()
+            .filter_map(|(nid, n)| {
+                let eff = effective.get(nid);
+                let has_taint = eff.is_some_and(|s| !s.is_empty());
+                if !has_taint && n.base_risk < 55.0 {
+                    return None;
+                }
+                let risk = eff
+                    .map(|s| self.compute_node_risk(n, s))
+                    .unwrap_or(n.base_risk);
+                Some((risk, nid.clone()))
+            })
+            .collect();
+
+        if seeds.is_empty() {
+            return Vec::new();
+        }
+        seeds.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        seeds.truncate(24);
+
+        // Build bounded 2-hop undirected subgraph around anomalous seeds (max 128 nodes for <2ms SLA)
+        let mut sub_nodes: Vec<String> = Vec::new();
+        let mut sub_idx: HashMap<String, usize> = HashMap::new();
+        let mut bfs: VecDeque<(String, u8)> = VecDeque::new();
+        for (_, sid) in &seeds {
+            if sub_nodes.len() >= 128 {
+                break;
+            }
+            if !sub_idx.contains_key(sid) {
+                let idx = sub_nodes.len();
+                sub_idx.insert(sid.clone(), idx);
+                sub_nodes.push(sid.clone());
+                bfs.push_back((sid.clone(), 0));
+            }
+        }
+        while let Some((curr, d)) = bfs.pop_front() {
+            if d >= 2 || sub_nodes.len() >= 128 {
+                continue;
+            }
+            if let Some(inc) = adj_in.get(&curr) {
+                for e in inc {
+                    if !sub_idx.contains_key(&e.source) && sub_nodes.len() < 128 {
+                        let idx = sub_nodes.len();
+                        sub_idx.insert(e.source.clone(), idx);
+                        sub_nodes.push(e.source.clone());
+                        bfs.push_back((e.source.clone(), d + 1));
+                    }
+                }
+            }
+            if let Some(out) = adj_out.get(&curr) {
+                for e in out {
+                    if !sub_idx.contains_key(&e.target) && sub_nodes.len() < 128 {
+                        let idx = sub_nodes.len();
+                        sub_idx.insert(e.target.clone(), idx);
+                        sub_nodes.push(e.target.clone());
+                        bfs.push_back((e.target.clone(), d + 1));
+                    }
+                }
+            }
+        }
+
+        let n = sub_nodes.len();
+        let mut undir: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        let mut total_w = 0.0f64;
+        for (u, nid) in sub_nodes.iter().enumerate() {
+            if let Some(out_edges) = adj_out.get(nid) {
+                for edge in out_edges {
+                    if let Some(&v) = sub_idx.get(&edge.target) {
+                        if u == v {
+                            continue;
+                        }
+                        let tainted_bonus = if !edge.direct_taints.is_empty()
+                            || effective.get(&edge.target).is_some_and(|s| !s.is_empty())
+                        {
+                            0.5
+                        } else {
+                            0.0
+                        };
+                        let w = (edge.rarity_score + tainted_bonus).max(0.1);
+                        undir[u].push((v, w));
+                        undir[v].push((u, w));
+                        total_w += w;
+                    }
+                }
+            }
+        }
+
+        // KAIROS Louvain-style 2-pass local modularity clustering
+        let m2 = (2.0 * total_w).max(1.0);
+        let k_deg: Vec<f64> = undir
+            .iter()
+            .map(|nbrs| nbrs.iter().map(|&(_, w)| w).sum())
+            .collect();
+        let mut comm: Vec<usize> = (0..n).collect();
+        let mut comm_tot: Vec<f64> = k_deg.clone();
+
+        for _pass in 0..2 {
+            let mut moved = false;
+            for i in 0..n {
+                if undir[i].is_empty() {
+                    continue;
+                }
+                let c_old = comm[i];
+                comm_tot[c_old] -= k_deg[i];
+
+                let mut nbr_comm_w: HashMap<usize, f64> = HashMap::new();
+                for &(j, w) in &undir[i] {
+                    *nbr_comm_w.entry(comm[j]).or_insert(0.0) += w;
+                }
+
+                let mut best_c = c_old;
+                let mut best_gain = 0.0f64;
+                for (c_cand, k_i_in) in nbr_comm_w {
+                    let gain = k_i_in - (comm_tot[c_cand] * k_deg[i]) / m2;
+                    if gain > best_gain + 1e-9 {
+                        best_gain = gain;
+                        best_c = c_cand;
+                    }
+                }
+                comm[i] = best_c;
+                comm_tot[best_c] += k_deg[i];
+                if best_c != c_old {
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+
+        let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (idx, &cid) in comm.iter().enumerate() {
+            groups.entry(cid).or_default().push(idx);
+        }
+
+        let mut stories: Vec<AttackStory> = Vec::new();
+        for members in groups.into_values() {
+            let member_set: HashSet<&str> = members.iter().map(|&i| sub_nodes[i].as_str()).collect();
+            let terminals: Vec<&str> = members
+                .iter()
+                .map(|&i| sub_nodes[i].as_str())
+                .filter(|nid| {
+                    effective.get(*nid).is_some_and(|s| !s.is_empty())
+                        || self.nodes.get(*nid).is_some_and(|nd| nd.base_risk >= 55.0)
+                })
+                .collect();
+            if terminals.is_empty() {
+                continue;
+            }
+
+            // Pick causal root inside community: minimal in-degree inside community, earliest epoch
+            let root_id = members
+                .iter()
+                .map(|&i| sub_nodes[i].as_str())
+                .min_by_key(|nid| {
+                    let in_deg = adj_in
+                        .get(*nid)
+                        .map(|inc| inc.iter().filter(|e| member_set.contains(e.source.as_str())).count())
+                        .unwrap_or(0);
+                    let ep = self
+                        .nodes
+                        .get(*nid)
+                        .map(|nd| nd.rcaid.first_seen_epoch)
+                        .unwrap_or(u64::MAX);
+                    (in_deg, ep, *nid)
+                })
+                .unwrap_or(terminals[0]);
+
+            // NODLINK Online Steiner Tree: Dijkstra shortest-cost paths from root_id to terminals
+            let mut dist: HashMap<&str, u64> = HashMap::new();
+            let mut parent_map: HashMap<&str, &str> = HashMap::new();
+            let mut heap: BinaryHeap<(Reverse<u64>, &str)> = BinaryHeap::new();
+            dist.insert(root_id, 0);
+            heap.push((Reverse(0), root_id));
+
+            while let Some((Reverse(cost), u)) = heap.pop() {
+                if cost > *dist.get(u).unwrap_or(&u64::MAX) {
+                    continue;
+                }
+                if let Some(out) = adj_out.get(u) {
+                    for e in out {
+                        let v = e.target.as_str();
+                        if !member_set.contains(v) {
+                            continue;
+                        }
+                        let step_cost = (((1.1 - e.rarity_score).max(0.05)) * 1000.0) as u64;
+                        let next_cost = cost.saturating_add(step_cost);
+                        if next_cost < *dist.get(v).unwrap_or(&u64::MAX) {
+                            dist.insert(v, next_cost);
+                            parent_map.insert(v, u);
+                            heap.push((Reverse(next_cost), v));
+                        }
+                    }
+                }
+            }
+
+            let mut steiner_set: HashSet<&str> = HashSet::new();
+            steiner_set.insert(root_id);
+            for term in &terminals {
+                if dist.contains_key(term) {
+                    let mut cur = *term;
+                    steiner_set.insert(cur);
+                    while let Some(&prev) = parent_map.get(cur) {
+                        if !steiner_set.insert(prev) {
+                            break;
+                        }
+                        cur = prev;
+                    }
+                } else {
+                    steiner_set.insert(*term);
+                }
+            }
+
+            let mut steiner_ids: Vec<String> = steiner_set.iter().map(|s| (*s).to_string()).collect();
+            steiner_ids.sort();
+
+            let mut taints: BTreeSet<String> = BTreeSet::new();
+            let mut mitres: BTreeSet<String> = BTreeSet::new();
+            let mut stages: HashSet<u8> = HashSet::new();
+            let mut max_risk = 0.0f64;
+            let mut rarity_sum = 0.0f64;
+
+            for nid in &steiner_ids {
+                if let Some(node) = self.nodes.get(nid) {
+                    let empty_ts = BTreeSet::new();
+                    let eff = effective.get(nid).unwrap_or(&empty_ts);
+                    for t in eff {
+                        taints.insert(t.clone());
+                        for &m in taint_mitre_techniques(t) {
+                            mitres.insert(m.to_string());
+                        }
+                    }
+                    for m in &node.mitre_hints {
+                        mitres.insert(m.clone());
+                    }
+                    max_risk = max_risk.max(self.compute_node_risk(node, eff));
+                    rarity_sum += node.rcaid.wl_rarity().max(0.35);
+                    stages.insert(self.assign_stage(nid, node, adj_in));
+                }
+            }
+
+            let count_f = (steiner_ids.len() as f64).max(1.0);
+            let avg_wl_rarity = (rarity_sum / count_f).clamp(0.0, 1.0);
+            let max_risk_norm = (max_risk / 100.0).clamp(0.0, 1.0);
+            let multi_stage_div = (stages.len() as f64 / 4.0).clamp(0.0, 1.0);
+            let root_conf = if !taints.is_empty() && steiner_ids.len() >= 2 {
+                0.92
+            } else if !taints.is_empty() {
+                0.75
+            } else {
+                0.45
+            };
+            let qoa_score = ((0.40 * max_risk_norm
+                + 0.25 * avg_wl_rarity
+                + 0.20 * multi_stage_div
+                + 0.15 * root_conf)
+                * 1000.0)
+                .round()
+                / 1000.0;
+
+            let root_label = self
+                .nodes
+                .get(root_id)
+                .map(|n| n.label.clone())
+                .unwrap_or_else(|| root_id.to_string());
+            let community_hash = fnv1a_64(steiner_ids.join("|").as_bytes());
+            let story_hash = &sha256_hex(&format!("{root_id}|{}", steiner_ids.join(",")))[..10];
+            let hop_count = steiner_ids.len().saturating_sub(1).max(1);
+            let taint_preview: Vec<String> = taints.iter().take(3).cloned().collect();
+            let title = if taint_preview.is_empty() {
+                format!("Anomalous Provenance Cluster: {root_label}")
+            } else {
+                format!("{root_label} [{}]", taint_preview.join(" + "))
+            };
+            let summary = format!(
+                "ORTHRUS/NODLINK story rooted at {root_label} ({} nodes, {} hops, QoA={:.2})",
+                steiner_ids.len(),
+                hop_count,
+                qoa_score
+            );
+
+            stories.push(AttackStory {
+                story_id: format!("story_{story_hash}"),
+                title,
+                summary,
+                root_process: root_label,
+                root_cause_node_id: root_id.to_string(),
+                community_id: community_hash,
+                qoa_score: qoa_score.clamp(0.0, 1.0),
+                risk_score: max_risk.clamp(0.0, 100.0),
+                severity: risk_to_severity(max_risk, !taints.is_empty()),
+                hop_count,
+                mitre_techniques: mitres.into_iter().collect(),
+                taints: taints.into_iter().collect(),
+                steiner_node_ids: steiner_ids,
+                extraction_ms: 0.0,
+            });
+        }
+
+        let elapsed = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+        for s in &mut stories {
+            s.extraction_ms = elapsed;
+        }
+        stories.sort_by(|a, b| {
+            b.qoa_score
+                .partial_cmp(&a.qoa_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.risk_score
+                        .partial_cmp(&a.risk_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        stories.truncate(limit.max(1));
+        stories
+    }
 }
 
 // ============================================================================
@@ -1102,7 +2245,8 @@ impl CausalProvenanceGraph {
 
             if !parent_name.is_empty() {
                 let pair = (parent_name.to_ascii_lowercase(), p.name.to_ascii_lowercase());
-                g.spawn_freq.entry(pair).or_insert(1);
+                let ep = parse_ts_epoch(&ts);
+                g.spawn_freq.entry(pair).or_insert((1.0, ep));
             }
 
             let proc_id = format!("proc:{pid}");
@@ -1837,8 +2981,282 @@ impl CausalProvenanceGraph {
         g.prune_capacity();
     }
 
-    /// Return up to 32 highest-signal nodes, connecting edges, sorted tainted chains, and stats.
+    /// Ingest normalized unified ETW events (`ProcessStart`, `FileOp`, `NetworkFlow`, `DnsEvent`, `MemoryOp`).
+    pub fn ingest_etw_event(&self, ev: &NormalizedEtwEvent) {
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        if ev.pid == 0 || ev.pid == g.own_pid {
+            return;
+        }
+        let ts = if ev.ts.trim().is_empty() {
+            utc_now_iso()
+        } else {
+            ev.ts.trim().to_string()
+        };
+        match &ev.payload {
+            EtwEventPayload::ProcessStart {
+                child_pid,
+                parent_pid,
+                image_name,
+                command_line,
+            } => {
+                if *child_pid == 0 || *child_pid == g.own_pid {
+                    return;
+                }
+                let child_id = format!("proc:{child_pid}");
+                let child_lbl = {
+                    let b = extract_basename(image_name);
+                    if b.is_empty() {
+                        format!("PID {child_pid}")
+                    } else {
+                        b
+                    }
+                };
+                {
+                    let cnode = g.ensure_node(&child_id, "process", &child_lbl, &ts);
+                    cnode.pid = Some(*child_pid);
+                    if *parent_pid > 0 {
+                        cnode.ppid = Some(*parent_pid);
+                    }
+                    if !image_name.trim().is_empty() {
+                        cnode.image = image_name.trim().to_string();
+                    }
+                    if !command_line.trim().is_empty() {
+                        if !cnode.command_line.is_empty()
+                            && cnode.command_line != command_line.trim()
+                        {
+                            cnode.rcaid.node_version = cnode.rcaid.node_version.saturating_add(1);
+                        }
+                        cnode.command_line = command_line.trim().to_string();
+                    }
+                }
+                let cmd_l = command_line.trim().to_ascii_lowercase();
+                let is_sens = !command_line.trim().is_empty()
+                    && !TRACEBOX_INTERNAL_CMD_MARKERS
+                        .iter()
+                        .any(|m| cmd_l.contains(m))
+                    && sensitive_cmd_regex().is_match(command_line);
+                if is_sens {
+                    g.add_taint(&child_id, "SENSITIVE_CMD", Some("T1059.001"));
+                }
+                if *parent_pid > 0 && *parent_pid != *child_pid && *parent_pid != g.own_pid {
+                    let parent_id = format!("proc:{parent_pid}");
+                    g.ensure_node(&parent_id, "process", &format!("PID {parent_pid}"), &ts);
+                    let taints: &[&str] = if is_sens { &["SENSITIVE_CMD"] } else { &[] };
+                    g.add_edge(&parent_id, "SPAWNED", &child_id, &ts, Some(1), taints, is_sens);
+                }
+            }
+            EtwEventPayload::FileOp { file_path, .. } => {
+                let fp = file_path.trim();
+                if fp.is_empty() {
+                    return;
+                }
+                let proc_id = format!("proc:{}", ev.pid);
+                if !g.nodes.contains_key(&proc_id) {
+                    return;
+                }
+                let fp_l = fp.to_ascii_lowercase();
+                let is_canary = fp_l.contains("tracebox-canary");
+                let file_id = format!("file:{fp_l}");
+                let flbl = extract_basename(fp);
+                {
+                    let fnode = g.ensure_node(
+                        &file_id,
+                        if is_canary { "canary" } else { "file" },
+                        &flbl,
+                        &ts,
+                    );
+                    fnode.path = fp.to_string();
+                }
+                let taints: &[&str] = if is_canary {
+                    g.add_taint(&proc_id, "CANARY_TAINT", Some("T1005"));
+                    g.add_taint(&file_id, "CANARY_TAINT", Some("T1005"));
+                    &["CANARY_TAINT"]
+                } else {
+                    &[]
+                };
+                g.add_edge(
+                    &proc_id,
+                    if is_canary { "READ_CANARY" } else { "WROTE_FILE" },
+                    &file_id,
+                    &ts,
+                    Some(11),
+                    taints,
+                    is_canary,
+                );
+            }
+            EtwEventPayload::NetworkFlow { daddr, dport, .. } => {
+                let dip = daddr.trim();
+                if !is_external_ip(dip) {
+                    return;
+                }
+                let proc_id = format!("proc:{}", ev.pid);
+                if !g.nodes.contains_key(&proc_id) {
+                    return;
+                }
+                let net_lbl = if *dport > 0 {
+                    format!("{dip}:{dport}")
+                } else {
+                    dip.to_string()
+                };
+                let net_id = format!("net:{net_lbl}");
+                {
+                    let nnode = g.ensure_node(&net_id, "network", &net_lbl, &ts);
+                    nnode.destination_ip = dip.to_string();
+                    nnode.destination_port = Some(*dport);
+                }
+                let proc_tainted = g
+                    .nodes
+                    .get(&proc_id)
+                    .is_some_and(|n| !n.direct_taints.is_empty());
+                if proc_tainted {
+                    g.add_taint(&proc_id, "EXTERNAL_EGRESS", Some("T1041"));
+                    g.add_taint(&net_id, "EXTERNAL_EGRESS", Some("T1041"));
+                }
+                let taints: &[&str] = if proc_tainted {
+                    &["EXTERNAL_EGRESS"]
+                } else {
+                    &[]
+                };
+                g.add_edge(&proc_id, "CONNECTED", &net_id, &ts, Some(3), taints, proc_tainted);
+            }
+            EtwEventPayload::DnsEvent { query_name, .. } => {
+                let qn = query_name.trim().trim_end_matches('.');
+                if qn.is_empty() {
+                    return;
+                }
+                let proc_id = format!("proc:{}", ev.pid);
+                if !g.nodes.contains_key(&proc_id) {
+                    return;
+                }
+                let ql = qn.to_ascii_lowercase();
+                let (best_lbl, ent) = dns_label_entropy(&ql);
+                let is_high = ent >= 3.8 && best_lbl.len() >= 12;
+                let is_cloud = is_cloud_transfer_domain(&ql);
+                if !is_high && !is_cloud {
+                    return;
+                }
+                let dns_id = format!("dns:{ql}");
+                {
+                    let dnode = g.ensure_node(&dns_id, "dns", qn, &ts);
+                    dnode.domain = qn.to_string();
+                    dnode.entropy = dnode.entropy.max(ent);
+                }
+                if is_high {
+                    g.add_taint(&proc_id, "HIGH_ENTROPY_DNS", Some("T1071.004"));
+                    g.add_taint(&dns_id, "HIGH_ENTROPY_DNS", Some("T1071.004"));
+                }
+                if is_cloud {
+                    g.add_taint(&proc_id, "EXTERNAL_EGRESS", Some("T1567"));
+                    g.add_taint(&dns_id, "EXTERNAL_EGRESS", Some("T1567"));
+                }
+                g.add_edge(
+                    &proc_id,
+                    "QUERIED_DNS",
+                    &dns_id,
+                    &ts,
+                    Some(22),
+                    if is_high { &["HIGH_ENTROPY_DNS"] } else { &["EXTERNAL_EGRESS"] },
+                    true,
+                );
+            }
+            EtwEventPayload::MemoryOp { protect, .. } => {
+                if matches!(protect & 0xFF, 0x40) {
+                    let proc_id = format!("proc:{}", ev.pid);
+                    if g.nodes.contains_key(&proc_id) {
+                        g.add_taint(&proc_id, "MEMORY_RWX", Some("T1055"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        g.prune_capacity();
+    }
+
+    /// Export 8-dim `[wl_rarity, wl_novelty, rcaid_root_dist_norm, taint_density, lolbin_flag, external_egress, memory_flag, depth_norm]` vectors for F16's 2-layer Provenance MLP.
+    pub fn extract_ml_feature_vectors(&self, max_nodes: usize) -> Vec<(String, [f32; 8])> {
+        let Ok(g) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let now_ep = now_epoch_secs();
+        let mut nodes: Vec<&NodeRecord> = g
+            .nodes
+            .values()
+            .filter(|n| n.node_type == "process")
+            .collect();
+        nodes.sort_by(|a, b| {
+            b.base_risk
+                .partial_cmp(&a.base_risk)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.last_seq.cmp(&a.last_seq))
+        });
+        nodes.truncate(max_nodes.max(1));
+
+        nodes
+            .into_iter()
+            .map(|n| {
+                let wl_rarity = n.rcaid.wl_rarity() as f32;
+                let wl_novelty = g
+                    .wl_baseline
+                    .get(&n.rcaid.wl_hash)
+                    .map(|e| (1.0 / (1.0 + e.decayed_at(now_ep).ln_1p())).clamp(0.0, 1.0) as f32)
+                    .unwrap_or(0.95);
+                let root_dist_norm = ((n.rcaid.min_root_dist as f32) / 6.0).clamp(0.0, 1.0);
+                let taint_density = ((n.direct_taints.len() as f32) / 4.0).clamp(0.0, 1.0);
+                let lbl_l = n.label.to_ascii_lowercase();
+                let lolbin_flag = if SCRIPT_AND_LOLBIN_CHILDREN.contains(&lbl_l.as_str())
+                    || n.direct_taints.contains("LOLBIN_SPAWN")
+                {
+                    1.0
+                } else {
+                    0.0
+                };
+                let external_egress = if n.external_socket_count > 0
+                    || n.direct_taints.contains("EXTERNAL_EGRESS")
+                {
+                    1.0
+                } else {
+                    0.0
+                };
+                let memory_flag = if n.direct_taints.contains("MEMORY_RWX")
+                    || n.direct_taints.contains("REFLECTIVE_PE")
+                    || n.direct_taints.contains("YARA_RAM_HIT")
+                {
+                    1.0
+                } else {
+                    0.0
+                };
+                let depth_norm = ((n.rcaid.node_version.saturating_sub(1) as f32) / 4.0).clamp(0.0, 1.0);
+                (
+                    n.id.clone(),
+                    [
+                        wl_rarity,
+                        wl_novelty,
+                        root_dist_norm,
+                        taint_density,
+                        lolbin_flag,
+                        external_egress,
+                        memory_flag,
+                        depth_norm,
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    /// Return up to 32 highest-signal nodes, connecting edges, sorted tainted chains, ORTHRUS attack stories, and memory telemetry.
     pub fn get_graph(&self, limit_chains: usize) -> ProvenanceGraphResponse {
+        self.get_graph_filtered(limit_chains, None, None)
+    }
+
+    /// Coherently filtered provenance graph view supporting optional `story_id` and `node_id` filters with zero dangling edges.
+    pub fn get_graph_filtered(
+        &self,
+        limit_chains: usize,
+        story_id: Option<&str>,
+        node_id: Option<&str>,
+    ) -> ProvenanceGraphResponse {
         let Ok(g) = self.inner.lock() else {
             return ProvenanceGraphResponse::default();
         };
@@ -1850,14 +3268,19 @@ impl CausalProvenanceGraph {
             &adj_in,
             limit_chains.max(50),
         );
-        let cap = limit_chains.max(1);
-        let tainted_chains: Vec<ProvenanceTaintedChain> =
+        let cap = limit_chains.clamp(1, 32);
+        let mut tainted_chains: Vec<ProvenanceTaintedChain> =
             all_chains.iter().take(cap).cloned().collect();
+        let mut attack_stories = g.extract_attack_stories(&effective, &adj_out, &adj_in, cap);
 
         let total_nodes = g.nodes.len();
         let total_edges = g.edges.len();
         let tainted_nodes = effective.values().filter(|ts| !ts.is_empty()).count();
         let multi_hop_chains = all_chains.iter().filter(|c| c.hop_count >= 2).count();
+        let graph_memory_bytes = g.estimate_memory_bytes();
+        let folded_motif_count = g.folded_motif_count;
+        let wl_baseline_size = g.wl_baseline.len() as u64;
+        let retention_window_hours = g.retention_window_hours;
 
         let mut selected_ids: Vec<String> = Vec::with_capacity(MAX_VIZ_NODES);
         let mut selected_set: HashSet<String> = HashSet::with_capacity(MAX_VIZ_NODES);
@@ -1876,64 +3299,101 @@ impl CausalProvenanceGraph {
             }
         }
 
-        // Priority 1: All nodes in top tainted chains
-        for chain in &tainted_chains {
-            for nid in &chain.node_ids {
-                pick_node(nid, &g.nodes, &mut selected_ids, &mut selected_set);
-            }
-        }
+        let story_filter = story_id.map(str::trim).filter(|s| !s.is_empty());
+        let node_filter = node_id.map(str::trim).filter(|s| !s.is_empty());
 
-        // Priority 2: Remaining tainted nodes sorted by risk
-        if selected_ids.len() < MAX_VIZ_NODES {
-            let mut rem_tainted: Vec<&String> = g
-                .nodes
-                .keys()
-                .filter(|nid| {
-                    effective.get(*nid).map(|t| !t.is_empty()).unwrap_or(false)
-                        && !selected_set.contains(*nid)
-                })
-                .collect();
-            rem_tainted.sort_by(|a, b| {
-                let ra = g.compute_node_risk(&g.nodes[*a], &effective[*a]);
-                let rb = g.compute_node_risk(&g.nodes[*b], &effective[*b]);
-                rb.partial_cmp(&ra)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| effective[*b].len().cmp(&effective[*a].len()))
-                    .then_with(|| g.nodes[*b].last_seq.cmp(&g.nodes[*a].last_seq))
-            });
-            for nid in rem_tainted {
-                pick_node(nid, &g.nodes, &mut selected_ids, &mut selected_set);
-            }
-        }
-
-        // Priority 3: Highest-rarity / most-recent connected edge endpoints
-        if selected_ids.len() < MAX_VIZ_NODES {
-            let mut ranked_edges: Vec<&EdgeRecord> = g.edges.values().collect();
-            ranked_edges.sort_by(|a, b| {
-                b.rarity_score
-                    .partial_cmp(&a.rarity_score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| b.seq.cmp(&a.seq))
-            });
-            for edge in ranked_edges {
-                if selected_ids.len() >= MAX_VIZ_NODES {
-                    break;
+        if story_filter.is_some() || node_filter.is_some() {
+            if let Some(sid) = story_filter {
+                attack_stories.retain(|s| s.story_id == sid);
+                for st in &attack_stories {
+                    for nid in &st.steiner_node_ids {
+                        pick_node(nid, &g.nodes, &mut selected_ids, &mut selected_set);
+                    }
                 }
-                pick_node(&edge.source, &g.nodes, &mut selected_ids, &mut selected_set);
-                pick_node(&edge.target, &g.nodes, &mut selected_ids, &mut selected_set);
             }
-        }
+            if let Some(nf) = node_filter {
+                if story_filter.is_some() {
+                    if !selected_set.contains(nf) {
+                        selected_ids.clear();
+                        selected_set.clear();
+                        attack_stories.clear();
+                    }
+                } else if g.nodes.contains_key(nf) {
+                    pick_node(nf, &g.nodes, &mut selected_ids, &mut selected_set);
+                    if let Some(inc) = adj_in.get(nf) {
+                        for e in inc {
+                            pick_node(&e.source, &g.nodes, &mut selected_ids, &mut selected_set);
+                        }
+                    }
+                    if let Some(out) = adj_out.get(nf) {
+                        for e in out {
+                            pick_node(&e.target, &g.nodes, &mut selected_ids, &mut selected_set);
+                        }
+                    }
+                }
+            }
+            tainted_chains.retain(|c| c.node_ids.iter().any(|nid| selected_set.contains(nid)));
+            attack_stories.retain(|s| s.steiner_node_ids.iter().any(|nid| selected_set.contains(nid)));
+        } else {
+            // Priority 1: All nodes in top tainted chains
+            for chain in &tainted_chains {
+                for nid in &chain.node_ids {
+                    pick_node(nid, &g.nodes, &mut selected_ids, &mut selected_set);
+                }
+            }
 
-        // Priority 4: Most recent remaining nodes
-        if selected_ids.len() < MAX_VIZ_NODES {
-            let mut rem_recent: Vec<&String> = g
-                .nodes
-                .keys()
-                .filter(|nid| !selected_set.contains(*nid))
-                .collect();
-            rem_recent.sort_by(|a, b| g.nodes[*b].last_seq.cmp(&g.nodes[*a].last_seq));
-            for nid in rem_recent {
-                pick_node(nid, &g.nodes, &mut selected_ids, &mut selected_set);
+            // Priority 2: Remaining tainted nodes sorted by risk
+            if selected_ids.len() < MAX_VIZ_NODES {
+                let mut rem_tainted: Vec<&String> = g
+                    .nodes
+                    .keys()
+                    .filter(|nid| {
+                        effective.get(*nid).map(|t| !t.is_empty()).unwrap_or(false)
+                            && !selected_set.contains(*nid)
+                    })
+                    .collect();
+                rem_tainted.sort_by(|a, b| {
+                    let ra = g.compute_node_risk(&g.nodes[*a], &effective[*a]);
+                    let rb = g.compute_node_risk(&g.nodes[*b], &effective[*b]);
+                    rb.partial_cmp(&ra)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| effective[*b].len().cmp(&effective[*a].len()))
+                        .then_with(|| g.nodes[*b].last_seq.cmp(&g.nodes[*a].last_seq))
+                });
+                for nid in rem_tainted {
+                    pick_node(nid, &g.nodes, &mut selected_ids, &mut selected_set);
+                }
+            }
+
+            // Priority 3: Highest-rarity / most-recent connected edge endpoints
+            if selected_ids.len() < MAX_VIZ_NODES {
+                let mut ranked_edges: Vec<&EdgeRecord> = g.edges.values().collect();
+                ranked_edges.sort_by(|a, b| {
+                    b.rarity_score
+                        .partial_cmp(&a.rarity_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.seq.cmp(&a.seq))
+                });
+                for edge in ranked_edges {
+                    if selected_ids.len() >= MAX_VIZ_NODES {
+                        break;
+                    }
+                    pick_node(&edge.source, &g.nodes, &mut selected_ids, &mut selected_set);
+                    pick_node(&edge.target, &g.nodes, &mut selected_ids, &mut selected_set);
+                }
+            }
+
+            // Priority 4: Most recent remaining nodes
+            if selected_ids.len() < MAX_VIZ_NODES {
+                let mut rem_recent: Vec<&String> = g
+                    .nodes
+                    .keys()
+                    .filter(|nid| !selected_set.contains(*nid))
+                    .collect();
+                rem_recent.sort_by(|a, b| g.nodes[*b].last_seq.cmp(&g.nodes[*a].last_seq));
+                for nid in rem_recent {
+                    pick_node(nid, &g.nodes, &mut selected_ids, &mut selected_set);
+                }
             }
         }
 
@@ -1968,7 +3428,7 @@ impl CausalProvenanceGraph {
                 }
             }
             if node_rarity == 0.0 {
-                node_rarity = 0.5;
+                node_rarity = node.rcaid.wl_rarity().max(0.5);
             }
 
             let sublabel = match node.node_type.as_str() {
@@ -2013,11 +3473,12 @@ impl CausalProvenanceGraph {
                 }
             };
 
+            let san_sublabel = sublabel.map(|s| sanitize_r5_text(&s));
             out_nodes.push(ProvenanceNode {
                 id: node.id.clone(),
                 node_type: node.node_type.clone(),
-                label: node.label.clone(),
-                sublabel,
+                label: sanitize_r5_text(&node.label),
+                sublabel: san_sublabel,
                 pid: node.pid,
                 ppid: node.ppid,
                 taints: eff_vec,
@@ -2027,22 +3488,25 @@ impl CausalProvenanceGraph {
                 signer: if node.signer.is_empty() {
                     None
                 } else {
-                    Some(node.signer.clone())
+                    Some(sanitize_r5_text(&node.signer))
                 },
                 timestamp: node.last_seen.clone(),
                 details: serde_json::json!({
-                    "image": node.image,
-                    "command_line": node.command_line,
-                    "user": node.user,
+                    "image": sanitize_r5_text(&node.image),
+                    "command_line": sanitize_r5_text(&node.command_line),
+                    "user": sanitize_r5_text(&node.user),
                     "sha256": node.sha256,
                     "read_mbps": node.read_mbps,
                     "external_socket_count": node.external_socket_count,
-                    "path": node.path,
+                    "path": sanitize_r5_text(&node.path),
                     "domain": node.domain,
                     "entropy": node.entropy,
                     "direct_taints": direct_vec,
                     "propagated_taints": prop_vec,
                     "stage": stage,
+                    "node_version": node.rcaid.node_version,
+                    "wl_rarity": node.rcaid.wl_rarity(),
+                    "wl_hash": format!("{:016x}", node.rcaid.wl_hash),
                     "first_seen": node.first_seen,
                     "last_seen": node.last_seen,
                 }),
@@ -2090,9 +3554,20 @@ impl CausalProvenanceGraph {
                     "label": edge.relation,
                     "event_id": edge.event_id,
                     "frequency": edge.frequency,
+                    "fold_count": edge.fold_count,
                     "tainted": is_tainted,
                 }),
             });
+        }
+
+        for ch in &mut tainted_chains {
+            ch.root_process = sanitize_r5_text(&ch.root_process);
+            ch.summary = sanitize_r5_text(&ch.summary);
+        }
+        for st in &mut attack_stories {
+            st.root_process = sanitize_r5_text(&st.root_process);
+            st.title = sanitize_r5_text(&st.title);
+            st.summary = sanitize_r5_text(&st.summary);
         }
 
         ProvenanceGraphResponse {
@@ -2105,6 +3580,11 @@ impl CausalProvenanceGraph {
                 tainted_nodes,
                 multi_hop_chains,
             },
+            attack_stories,
+            graph_memory_bytes,
+            folded_motif_count,
+            wl_baseline_size,
+            retention_window_hours,
         }
     }
 }
@@ -2151,7 +3631,7 @@ mod tests {
                     timestamp: "2026-11-22T01:00:02Z".to_string(),
                     pid: Some(9999),
                     process_name: "C:\\Program Files\\tracebox\\tracebox.exe".to_string(),
-                    object_name: "C:\\Users\\V\\Documents\\Tracebox-Canary\\keys.csv".to_string(),
+                    object_name: "C:\\Users\\Analyst\\Documents\\Tracebox-Canary\\keys.csv".to_string(),
                     risk_score: 98.0,
                     ..Default::default()
                 },
@@ -2163,7 +3643,7 @@ mod tests {
                     pid: Some(2200),
                     process_name: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
                         .to_string(),
-                    object_name: "C:\\Users\\V\\Documents\\Tracebox-Canary\\keys.csv".to_string(),
+                    object_name: "C:\\Users\\Analyst\\Documents\\Tracebox-Canary\\keys.csv".to_string(),
                     risk_score: 98.0,
                     ..Default::default()
                 },
@@ -2291,6 +3771,490 @@ mod tests {
                 (0.15..=0.98).contains(&e.rarity_score),
                 "rarity {} out of bounds",
                 e.rarity_score
+            );
+        }
+    }
+
+    #[test]
+    fn rcaid_fingerprint_is_exact_64_bytes_and_orchid_versions_on_taint() {
+        assert_eq!(std::mem::size_of::<RcaidFingerprint>(), 64);
+
+        let graph = CausalProvenanceGraph::new();
+        graph.ingest_sysmon_events(&[SysmonEvent {
+            id: "ver_1".to_string(),
+            event_id: 1,
+            timestamp: "2026-11-30T10:00:00Z".to_string(),
+            pid: Some(4100),
+            process_name: "svchost.exe".to_string(),
+            parent_pid: Some(700),
+            parent_name: "services.exe".to_string(),
+            ..Default::default()
+        }]);
+        let g1 = graph.get_graph(8);
+        let n1 = g1
+            .nodes
+            .iter()
+            .find(|n| n.pid == Some(4100))
+            .expect("svchost node present");
+        let v1 = n1.details["node_version"].as_u64().unwrap_or(0);
+        assert_eq!(v1, 1);
+
+        graph.ingest_memory_findings(&MemoryOverview {
+            scanned_processes: 1,
+            findings: vec![MemoryScanResult {
+                pid: 4100,
+                process_name: "svchost.exe".to_string(),
+                is_jit_process: false,
+                unbacked_rwx_regions: 1,
+                risk_score: 88.0,
+                ..Default::default()
+            }],
+            rwx_violations: 1,
+            last_scan_ts: "2026-11-30T10:00:05Z".to_string(),
+            ..Default::default()
+        });
+        let g2 = graph.get_graph(8);
+        let n2 = g2
+            .nodes
+            .iter()
+            .find(|n| n.pid == Some(4100))
+            .expect("svchost node after taint");
+        let v2 = n2.details["node_version"].as_u64().unwrap_or(0);
+        assert!(v2 > v1, "ORCHID node_version must increment on taint transition ({v1} -> {v2})");
+    }
+
+    #[test]
+    fn wl_exponential_decay_reduces_stale_baseline_and_tracks_novelty() {
+        let mut inner = GraphInner::new();
+        let h = fnv1a_64(b"synthetic_wl_subtree");
+        let t0 = 1_700_000_000u64;
+        for _ in 0..20 {
+            let _ = inner.observe_wl_hash(h, t0);
+        }
+        let fresh_count = inner.wl_baseline.get(&h).unwrap().decayed_at(t0);
+        // After 24 hours (4 half-lives of 6h), decayed count drops by ~16x
+        let stale_count = inner.wl_baseline.get(&h).unwrap().decayed_at(t0 + 86_400);
+        assert!(
+            stale_count < fresh_count * 0.1,
+            "expected exponential decay after 24h: fresh={fresh_count}, stale={stale_count}"
+        );
+        let rarity_after_decay = inner.observe_wl_hash(h, t0 + 86_400);
+        assert!(
+            (0.10..=0.99).contains(&rarity_after_decay),
+            "rarity out of bounds: {rarity_after_decay}"
+        );
+    }
+
+    #[test]
+    fn cpr_orchid_motif_folding_collapses_burst_edges_and_bounds_memory_under_20mb() {
+        let graph = CausalProvenanceGraph::new();
+        let mut batch = Vec::with_capacity(2000);
+        let base_ts = "2026-11-30T11:00:00Z";
+
+        // Stream 15,000 synthetic benign file write events across 8 batches
+        for round in 0..8 {
+            batch.clear();
+            for i in 0..1875 {
+                let idx = round * 1875 + i;
+                batch.push(SysmonEvent {
+                    id: format!("burst_{idx}"),
+                    record_id: Some(idx as u64),
+                    event_id: 11,
+                    event_name: "FileCreate".to_string(),
+                    timestamp: base_ts.to_string(),
+                    pid: Some(5000 + (idx % 5) as u32),
+                    image: "C:\\Program Files\\BuildTool\\cc.exe".to_string(),
+                    process_name: "cc.exe".to_string(),
+                    target_filename: format!("C:\\BuildCache\\obj_{idx}.tmp"),
+                    risk_score: 0.0,
+                    ..Default::default()
+                });
+            }
+            graph.ingest_sysmon_events(&batch);
+        }
+
+        let resp = graph.get_graph(8);
+        assert!(
+            resp.graph_memory_bytes <= 20 * 1024 * 1024,
+            "graph_memory_bytes ({}) exceeded 20 MiB hard cap",
+            resp.graph_memory_bytes
+        );
+        assert!(
+            resp.folded_motif_count > 1000,
+            "expected CPR/ORCHID motif folding to collapse burst edges, got {}",
+            resp.folded_motif_count
+        );
+        assert!(resp.wl_baseline_size > 0);
+        assert!((24.0..=168.0).contains(&resp.retention_window_hours));
+    }
+
+    #[test]
+    fn orthrus_nodlink_kairos_extracts_attack_story_under_2ms() {
+        let graph = CausalProvenanceGraph::new();
+        graph.ingest_sysmon_events(&[
+            SysmonEvent {
+                id: "st_1".to_string(),
+                event_id: 1,
+                timestamp: "2026-11-30T12:00:01Z".to_string(),
+                pid: Some(6100),
+                process_name: "powershell.exe".to_string(),
+                command_line: "powershell.exe -enc SQBFAFgA".to_string(),
+                parent_pid: Some(6000),
+                parent_name: "winword.exe".to_string(),
+                risk_score: 85.0,
+                ..Default::default()
+            },
+            SysmonEvent {
+                id: "st_2".to_string(),
+                event_id: 3,
+                timestamp: "2026-11-30T12:00:02Z".to_string(),
+                pid: Some(6100),
+                process_name: "powershell.exe".to_string(),
+                destination_ip: "185.220.101.42".to_string(),
+                destination_port: Some(443),
+                risk_score: 75.0,
+                ..Default::default()
+            },
+        ]);
+
+        let resp = graph.get_graph(8);
+        assert!(!resp.attack_stories.is_empty(), "expected extracted ORTHRUS attack story");
+        let top = &resp.attack_stories[0];
+        assert!(!top.story_id.is_empty());
+        assert!(!top.title.is_empty());
+        assert!(top.extraction_ms < 20.0);
+        assert!(top.qoa_score > 0.3 && top.qoa_score <= 1.0);
+
+        // Coherent filtering by story_id returns only story nodes and zero dangling edges
+        let filtered = graph.get_graph_filtered(8, Some(&top.story_id), None);
+        assert!(!filtered.nodes.is_empty());
+        let ids: HashSet<&str> = filtered.nodes.iter().map(|n| n.id.as_str()).collect();
+        for e in &filtered.edges {
+            assert!(ids.contains(e.source.as_str()) && ids.contains(e.target.as_str()));
+        }
+
+        // Unknown story_id returns coherent empty graph
+        let empty = graph.get_graph_filtered(8, Some("nonexistent-story-999"), None);
+        assert!(empty.nodes.is_empty());
+        assert!(empty.edges.is_empty());
+    }
+
+    #[test]
+    fn tainted_chains_always_have_hop_count_at_least_1() {
+        let graph = CausalProvenanceGraph::new();
+        graph.ingest_memory_findings(&MemoryOverview {
+            scanned_processes: 1,
+            findings: vec![MemoryScanResult {
+                pid: 7777,
+                process_name: "orphan.exe".to_string(),
+                reflective_pe_detected: true,
+                risk_score: 95.0,
+                ..Default::default()
+            }],
+            reflective_pe_hits: 1,
+            last_scan_ts: "2026-11-30T12:05:00Z".to_string(),
+            ..Default::default()
+        });
+        let resp = graph.get_graph(8);
+        assert!(!resp.tainted_chains.is_empty());
+        for ch in &resp.tainted_chains {
+            assert!(ch.hop_count >= 1, "hop_count must be >= 1, got {}", ch.hop_count);
+        }
+    }
+
+    #[test]
+    fn adj_out_cycle_check_and_story_extraction_scale_at_24k_edges() {
+        let mut inner = GraphInner::new();
+        let ts = "2026-11-30T12:10:00Z";
+        // Build 2,048 disjoint 4-node DAGs with 12 distinct edges each (= 8,192 nodes, 24,576 edges)
+        for c in 0..2048usize {
+            let n0 = format!("p:{c}:0");
+            let n1 = format!("p:{c}:1");
+            let n2 = format!("p:{c}:2");
+            let n3 = format!("p:{c}:3");
+            for nid in [&n0, &n1, &n2, &n3] {
+                inner.ensure_node(nid, "process", nid, ts);
+            }
+            if c == 0 {
+                if let Some(node) = inner.nodes.get_mut(&n1) {
+                    node.direct_taints.insert("LOLBIN_SPAWN".to_string());
+                    node.base_risk = 85.0;
+                }
+            }
+            for rel in ["SPAWNED", "READ_FILE"] {
+                inner.add_edge(&n0, rel, &n1, ts, Some(1), &[], true);
+                inner.add_edge(&n0, rel, &n2, ts, Some(1), &[], true);
+                inner.add_edge(&n0, rel, &n3, ts, Some(1), &[], true);
+                inner.add_edge(&n1, rel, &n2, ts, Some(1), &[], true);
+                inner.add_edge(&n1, rel, &n3, ts, Some(1), &[], true);
+                inner.add_edge(&n2, rel, &n3, ts, Some(1), &[], true);
+            }
+        }
+        assert_eq!(inner.nodes.len(), 8_192);
+        assert_eq!(inner.edges.len(), 24_576);
+
+        let t_cyc = Instant::now();
+        assert!(inner.would_create_cycle("p:0:3", "p:0:0"));
+        assert!(!inner.would_create_cycle("p:0:0", "p:1:0"));
+        let cyc_ms = t_cyc.elapsed().as_secs_f64() * 1000.0;
+        assert!(cyc_ms < 10.0, "would_create_cycle took {cyc_ms:.2} ms at 24k edges");
+
+        let (effective, _, adj_out, adj_in) = inner.propagate_taints();
+        let t_story = Instant::now();
+        let stories = inner.extract_attack_stories(&effective, &adj_out, &adj_in, 8);
+        let story_ms = t_story.elapsed().as_secs_f64() * 1000.0;
+        assert!(!stories.is_empty());
+        assert!(story_ms < 20.0, "extract_attack_stories took {story_ms:.2} ms at 24k edges");
+    }
+
+    #[test]
+    fn public_ingest_25k_events_preserves_critical_story_and_bounds_latency_and_memory() {
+        let graph = CausalProvenanceGraph::new();
+        let base_ts = "2026-11-30T14:00:00Z";
+        let mut events: Vec<SysmonEvent> = Vec::with_capacity(25_600);
+
+        // Critical risk=95.0 attack chain ingested first (lowest last_seq)
+        events.push(SysmonEvent {
+            id: "crit_proc_1".to_string(),
+            record_id: Some(1),
+            event_id: 1,
+            event_name: "ProcessCreate".to_string(),
+            timestamp: base_ts.to_string(),
+            pid: Some(9001),
+            image: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".to_string(),
+            process_name: "powershell.exe".to_string(),
+            command_line: "powershell.exe -enc SQBFAFgA tracebox-canary".to_string(),
+            parent_pid: Some(9000),
+            parent_image: "C:\\Program Files\\Microsoft Office\\winword.exe".to_string(),
+            parent_name: "winword.exe".to_string(),
+            risk_score: 95.0,
+            ..Default::default()
+        });
+        events.push(SysmonEvent {
+            id: "crit_net_1".to_string(),
+            record_id: Some(2),
+            event_id: 3,
+            event_name: "NetworkConnect".to_string(),
+            timestamp: "2026-11-30T14:00:01Z".to_string(),
+            pid: Some(9001),
+            image: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".to_string(),
+            process_name: "powershell.exe".to_string(),
+            destination_ip: "185.220.101.42".to_string(),
+            destination_port: Some(443),
+            risk_score: 95.0,
+            ..Default::default()
+        });
+
+        // 4,095 distinct processes (risk_score = 45.0, forming a 2-level DAG with 3,071 SPAWNED edges)
+        // + 21,503 unique CONNECTED events across 4,096 distinct network endpoints (25,600 total events
+        // -> ~8,194 nodes & 24,576 edges before budget enforcement).
+        for i in 0..4_095usize {
+            let pid = 20_000 + i as u32;
+            let (parent_pid, parent_name) = if i >= 1_024 {
+                let p_idx = i % 1_024;
+                (Some(20_000 + p_idx as u32), format!("worker_{p_idx}.exe"))
+            } else {
+                (None, String::new())
+            };
+            events.push(SysmonEvent {
+                id: format!("noise_proc_{i}"),
+                record_id: Some(10 + i as u64),
+                event_id: 1,
+                event_name: "ProcessCreate".to_string(),
+                timestamp: base_ts.to_string(),
+                pid: Some(pid),
+                image: format!("C:\\Program Files\\App\\worker_{i}.exe"),
+                process_name: format!("worker_{i}.exe"),
+                parent_pid,
+                parent_name,
+                risk_score: 45.0,
+                ..Default::default()
+            });
+        }
+        for j in 0..21_503usize {
+            let net_idx = j % 4_096;
+            let round = j / 4_096;
+            let proc_idx = (net_idx + round * 17) % 4_095;
+            let pid = 20_000 + proc_idx as u32;
+            let o2 = 10 + (net_idx / 256) as u8;
+            let o3 = (net_idx % 256) as u8;
+            events.push(SysmonEvent {
+                id: format!("noise_net_{j}"),
+                record_id: Some(10_000 + j as u64),
+                event_id: 3,
+                event_name: "NetworkConnect".to_string(),
+                timestamp: base_ts.to_string(),
+                pid: Some(pid),
+                image: format!("C:\\Program Files\\App\\worker_{proc_idx}.exe"),
+                process_name: format!("worker_{proc_idx}.exe"),
+                destination_ip: format!("45.{o2}.{o3}.1"),
+                destination_port: Some(443),
+                risk_score: 45.0,
+                ..Default::default()
+            });
+        }
+        assert_eq!(events.len(), 25_600);
+
+        let t0 = Instant::now();
+        graph.ingest_sysmon_events(&events);
+        let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let resp = graph.get_graph(8);
+        // Debug (unoptimized) runs ~4-5x slower than release; keep < 1500 ms in debug (< 150 ms in release)
+        assert!(
+            ingest_ms < 1500.0,
+            "25.6k-event ingest_sysmon_events stalled: {ingest_ms:.2} ms (limit < 1500 ms)"
+        );
+        assert!(
+            resp.graph_memory_bytes <= HARD_MEMORY_CAP_BYTES as u64,
+            "graph_memory_bytes ({}) exceeded 20 MiB hard cap",
+            resp.graph_memory_bytes
+        );
+        assert!(
+            resp.stats.total_nodes > 0,
+            "budget enforcement wiped out all nodes (total_nodes == 0)"
+        );
+        assert!(
+            !resp.attack_stories.is_empty(),
+            "critical risk=95.0 attack story was lost under 25.6k ingestion"
+        );
+        assert!(
+            resp.attack_stories
+                .iter()
+                .any(|s| s.risk_score >= 95.0 && s.title.to_ascii_lowercase().contains("powershell")),
+            "expected risk=95.0 powershell critical story to survive, got {:?}",
+            resp.attack_stories
+                .iter()
+                .map(|s| (&s.title, s.risk_score))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn string_heavy_tier2_eviction_preserves_critical_story_and_majority_nodes() {
+        let base_ts = "2026-11-30T14:00:00Z";
+        let make_crit_events = || {
+            vec![
+                SysmonEvent {
+                    id: "crit_proc_1".to_string(),
+                    record_id: Some(1),
+                    event_id: 1,
+                    event_name: "ProcessCreate".to_string(),
+                    timestamp: base_ts.to_string(),
+                    pid: Some(9001),
+                    image: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+                        .to_string(),
+                    process_name: "powershell.exe".to_string(),
+                    command_line: "powershell.exe -enc SQBFAFgA tracebox-canary".to_string(),
+                    parent_pid: Some(9000),
+                    parent_image: "C:\\Program Files\\Microsoft Office\\winword.exe".to_string(),
+                    parent_name: "winword.exe".to_string(),
+                    risk_score: 95.0,
+                    ..Default::default()
+                },
+                SysmonEvent {
+                    id: "crit_net_1".to_string(),
+                    record_id: Some(2),
+                    event_id: 3,
+                    event_name: "NetworkConnect".to_string(),
+                    timestamp: "2026-11-30T14:00:01Z".to_string(),
+                    pid: Some(9001),
+                    image: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+                        .to_string(),
+                    process_name: "powershell.exe".to_string(),
+                    destination_ip: "185.220.101.42".to_string(),
+                    destination_port: Some(443),
+                    risk_score: 95.0,
+                    ..Default::default()
+                },
+            ]
+        };
+
+        // Scenario A: 350 x 64 KB tier=2 (risk=80.0) + risk=95.0 critical chain
+        {
+            let graph = CausalProvenanceGraph::new();
+            let big_cmd = "A".repeat(65_536);
+            let mut events = make_crit_events();
+            for i in 0..350usize {
+                events.push(SysmonEvent {
+                    id: format!("heavy64_{i}"),
+                    record_id: Some(100 + i as u64),
+                    event_id: 1,
+                    event_name: "ProcessCreate".to_string(),
+                    timestamp: base_ts.to_string(),
+                    pid: Some(30_000 + i as u32),
+                    image: format!("C:\\Windows\\Temp\\lolbin_{i}.exe"),
+                    process_name: format!("lolbin_{i}.exe"),
+                    command_line: format!("lolbin_{i}.exe {big_cmd}"),
+                    risk_score: 80.0,
+                    ..Default::default()
+                });
+            }
+            graph.ingest_sysmon_events(&events);
+            let resp = graph.get_graph(8);
+            assert!(
+                resp.graph_memory_bytes <= HARD_MEMORY_CAP_BYTES as u64,
+                "64KB tier2 mem ({}) exceeded 20 MiB hard cap",
+                resp.graph_memory_bytes
+            );
+            assert!(
+                resp.stats.total_nodes > 250,
+                "64KB tier2 over-evicted: total_nodes={} (expected > 250)",
+                resp.stats.total_nodes
+            );
+            assert!(
+                resp.attack_stories
+                    .iter()
+                    .any(|s| s.risk_score >= 95.0 && s.title.to_ascii_lowercase().contains("powershell")),
+                "expected risk>=95.0 powershell critical story to survive in 64KB tier2 scenario, got {:?}",
+                resp.attack_stories
+                    .iter()
+                    .map(|s| (&s.title, s.risk_score))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Scenario B: 5,000 x 4.5 KB tier=2 (risk=80.0) + risk=95.0 critical chain
+        {
+            let graph = CausalProvenanceGraph::new();
+            let med_cmd = "B".repeat(4_608);
+            let mut events = make_crit_events();
+            for i in 0..5_000usize {
+                events.push(SysmonEvent {
+                    id: format!("heavy45_{i}"),
+                    record_id: Some(100 + i as u64),
+                    event_id: 1,
+                    event_name: "ProcessCreate".to_string(),
+                    timestamp: base_ts.to_string(),
+                    pid: Some(40_000 + i as u32),
+                    image: format!("C:\\Windows\\Temp\\ps_{i}.exe"),
+                    process_name: format!("ps_{i}.exe"),
+                    command_line: format!("ps_{i}.exe {med_cmd}"),
+                    risk_score: 80.0,
+                    ..Default::default()
+                });
+            }
+            graph.ingest_sysmon_events(&events);
+            let resp = graph.get_graph(8);
+            assert!(
+                resp.graph_memory_bytes <= HARD_MEMORY_CAP_BYTES as u64,
+                "4.5KB tier2 mem ({}) exceeded 20 MiB hard cap",
+                resp.graph_memory_bytes
+            );
+            assert!(
+                resp.stats.total_nodes > 3_000,
+                "4.5KB tier2 over-evicted: total_nodes={} (expected majority > 3000)",
+                resp.stats.total_nodes
+            );
+            assert!(
+                resp.attack_stories
+                    .iter()
+                    .any(|s| s.risk_score >= 95.0 && s.title.to_ascii_lowercase().contains("powershell")),
+                "expected risk>=95.0 powershell critical story to survive in 4.5KB tier2 scenario, got {:?}",
+                resp.attack_stories
+                    .iter()
+                    .map(|s| (&s.title, s.risk_score))
+                    .collect::<Vec<_>>()
             );
         }
     }

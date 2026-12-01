@@ -1,12 +1,19 @@
 import type {
+  AiStatusResponse,
   AlertingConfig,
   AlertingConfigUpdate,
   AlertTestResult,
   AllowlistConfig,
   AllowlistEntry,
   AllowlistMutationRequest,
+  AntiEvasionOverview,
+  AtomicBenchReport,
+  AttackStory,
   AuditEntry,
   AuditVerifyResult,
+  BacktestReport,
+  BacktestRequest,
+  ByovdStatusResponse,
   CanaryFile,
   CanaryTrip,
   CredentialVaultAlert,
@@ -15,8 +22,13 @@ import type {
   DeceptionStatus,
   DesktopStatus,
   DnsCacheEntry,
+  EdrTelemetryScorecard,
+  EnforceWdacRequest,
+  EnforceWdacResponse,
   EngineSupervisorStatus,
+  EtwSpineStatus,
   FirewallRuleResult,
+  ForensicExportMeta,
   FrontierStatus,
   HardeningCheck,
   KernelPosture,
@@ -52,6 +64,8 @@ import type {
   PolicyCompileResult,
   ProbeResult,
   ProcessControlResult,
+  ProcessIntegrityVerdict,
+  Profile99Status,
   ProvenanceEdge,
   ProvenanceGraphResponse,
   ProvenanceNode,
@@ -60,20 +74,26 @@ import type {
   RuntimePolicy,
   SecuritySaclEvent,
   SecuritySaclResponse,
+  SensorStatusSnapshot,
   SigmaHit,
   SigmaRuleAddResult,
   SigmaRuleSummary,
   SigmaStatus,
+  SplitProxyStatus,
+  SplitProxyUpdateRequest,
   SubjectType,
+  SurveillanceStatus,
   SysmonEvent,
   SysmonEventsResponse,
   TimeseriesPoint,
   TopologyGraph,
   VaultTarget,
+  WfpStatusSnapshot,
   WindowsEventLog,
   WireDpiEvent,
   WireDpiFlow,
   WireDpiSnapshot,
+  WireStatusV2,
   YaraXMatch,
   YaraXScanResult,
   YaraXStatus,
@@ -675,15 +695,13 @@ export const traceboxApi = {
 
   async getProcesses(params?: {
     search?: string
-    only_networked?: boolean
-    only_suspicious?: boolean
-    only_unsigned?: boolean
+    networked_only?: boolean
+    unsigned_only?: boolean
   }): Promise<{ processes: LiveProcess[]; total: number }> {
     const qs = new URLSearchParams()
     if (params?.search) qs.set('search', params.search)
-    if (params?.only_networked) qs.set('only_networked', 'true')
-    if (params?.only_suspicious) qs.set('only_suspicious', 'true')
-    if (params?.only_unsigned) qs.set('only_unsigned', 'true')
+    if (params?.networked_only) qs.set('networked_only', 'true')
+    if (params?.unsigned_only) qs.set('unsigned_only', 'true')
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/live/processes${suffix}`)
     const list = Array.isArray(raw)
@@ -732,15 +750,8 @@ export const traceboxApi = {
     })
   },
 
-  async getNetwork(params?: {
-    search?: string
-    anomalies_only?: boolean
-  }): Promise<LiveNetworkResponse> {
-    const qs = new URLSearchParams()
-    if (params?.search) qs.set('search', params.search)
-    if (params?.anomalies_only) qs.set('anomalies_only', 'true')
-    const suffix = qs.toString() ? `?${qs.toString()}` : ''
-    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/live/network${suffix}`)
+  async getNetwork(): Promise<LiveNetworkResponse> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/live/network`)
 
     const analyticsRaw = (raw.analytics ?? {}) as Record<string, unknown>
     return {
@@ -1099,6 +1110,7 @@ export const traceboxApi = {
     const taintedChains = chainsRaw.map((c, i) =>
       normalizeProvenanceChain((c ?? {}) as Record<string, unknown>, i),
     )
+    const storiesRaw = Array.isArray(raw.attack_stories) ? raw.attack_stories : []
     return {
       nodes,
       edges,
@@ -1112,6 +1124,14 @@ export const traceboxApi = {
         ),
         multi_hop_chains: asNum(statsRaw.multi_hop_chains, taintedChains.length),
       },
+      attack_stories: storiesRaw.map((s, i) =>
+        normalizeAttackStory((s ?? {}) as Record<string, unknown>, i),
+      ),
+      graph_memory_bytes: raw.graph_memory_bytes != null ? asNum(raw.graph_memory_bytes) : undefined,
+      folded_motif_count: raw.folded_motif_count != null ? asNum(raw.folded_motif_count) : undefined,
+      wl_baseline_size: raw.wl_baseline_size != null ? asNum(raw.wl_baseline_size) : undefined,
+      retention_window_hours:
+        raw.retention_window_hours != null ? asNum(raw.retention_window_hours) : undefined,
     }
   },
 
@@ -1257,6 +1277,331 @@ export const traceboxApi = {
   async getWireDpi(): Promise<WireDpiSnapshot> {
     const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v6/wire-dpi`)
     return normalizeWireDpiSnapshot(raw)
+  },
+
+  /* ---- tracebox v2.0 Wave 1–4 Native Endpoints ---- */
+
+  async getWfpStatus(): Promise<WfpStatusSnapshot> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/wfp/status`)
+    return normalizeWfpStatus(raw)
+  },
+
+  async getEtwStatus(): Promise<EtwSpineStatus> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/etw/status`)
+    return {
+      active: Boolean(raw.active),
+      session_name: asStr(raw.session_name, 'TraceboxUnifiedEtwSpine'),
+      elevation_required: Boolean(raw.elevation_required),
+      stack_walk_enabled: Boolean(raw.stack_walk_enabled),
+      providers_configured: asNum(raw.providers_configured),
+      providers_active: Array.isArray(raw.providers_active) ? raw.providers_active.map(String) : [],
+      events_total: asNum(raw.events_total),
+      events_dropped: asNum(raw.events_dropped),
+      last_event_ts: raw.last_event_ts ? asStr(raw.last_event_ts) : null,
+      fallback_mode: asStr(raw.fallback_mode, 'polling'),
+      error: raw.error ? asStr(raw.error) : null,
+    }
+  },
+
+  async getProcessIntegrity(): Promise<ProcessIntegrityVerdict[]> {
+    const raw = await fetchJson<unknown>(`${TRACEBOX_BASE}/v2/integrity/processes`)
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === 'object' && Array.isArray((raw as Record<string, unknown>).processes)
+        ? ((raw as Record<string, unknown>).processes as unknown[])
+        : raw && typeof raw === 'object' && Array.isArray((raw as Record<string, unknown>).verdicts)
+          ? ((raw as Record<string, unknown>).verdicts as unknown[])
+          : []
+    return list.map((item) => normalizeProcessIntegrity((item ?? {}) as Record<string, unknown>))
+  },
+
+  async getProfile99Status(): Promise<Profile99Status> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/deception/profile99/status`)
+    return normalizeProfile99Status(raw)
+  },
+
+  async armProfile99(): Promise<Profile99Status> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/deception/profile99/arm`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    })
+    return normalizeProfile99Status(raw)
+  },
+
+  async getWireStatusV2(): Promise<WireStatusV2> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/wire/status`)
+    return normalizeWireStatusV2(raw)
+  },
+
+  async getAntiEvasionOverview(): Promise<AntiEvasionOverview> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/memory/anti-evasion`)
+    const findingsRaw = Array.isArray(raw.findings) ? raw.findings : []
+    return {
+      scanned_at: asStr(raw.scanned_at, new Date().toISOString()),
+      scanned_processes: asNum(raw.scanned_processes),
+      ppl_skipped_count: asNum(raw.ppl_skipped_count),
+      cow_stomping_hits: asNum(raw.cow_stomping_hits),
+      hwbp_hits: asNum(raw.hwbp_hits),
+      veh_hook_hits: asNum(raw.veh_hook_hits),
+      sleeping_beacon_hits: asNum(raw.sleeping_beacon_hits),
+      poolparty_hits: asNum(raw.poolparty_hits),
+      call_stack_spoof_hits: asNum(raw.call_stack_spoof_hits),
+      total_findings: asNum(raw.total_findings, findingsRaw.length),
+      findings: findingsRaw.map((f, i) => ({
+        id: asStr((f as Record<string, unknown>)?.id, `aev_${i}`),
+        ts: asStr((f as Record<string, unknown>)?.ts, ''),
+        detector: asStr((f as Record<string, unknown>)?.detector, 'unknown'),
+        pid: asNum((f as Record<string, unknown>)?.pid),
+        process_name: asStr((f as Record<string, unknown>)?.process_name, 'unknown'),
+        severity: asStr((f as Record<string, unknown>)?.severity, 'HIGH').toUpperCase(),
+        risk_score: asNum((f as Record<string, unknown>)?.risk_score),
+        mitre: asStr((f as Record<string, unknown>)?.mitre, 'T1055'),
+        address: asStr((f as Record<string, unknown>)?.address, '0x0'),
+        module_or_target: asStr((f as Record<string, unknown>)?.module_or_target, ''),
+        summary: asStr((f as Record<string, unknown>)?.summary, ''),
+        details:
+          (f as Record<string, unknown>)?.details &&
+          typeof (f as Record<string, unknown>).details === 'object'
+            ? ((f as Record<string, unknown>).details as Record<string, unknown>)
+            : undefined,
+      })),
+    }
+  },
+
+  async getByovdStatus(): Promise<ByovdStatusResponse> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/byovd`)
+    return normalizeByovdStatus(raw)
+  },
+
+  async enforceWdac(req: EnforceWdacRequest): Promise<EnforceWdacResponse> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/byovd/enforce-wdac`, {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+    return {
+      status: asStr(raw.status, 'ok'),
+      enforced: Boolean(raw.enforced),
+      dry_run: Boolean(raw.dry_run),
+      audit_only: Boolean(raw.audit_only),
+      is_admin: Boolean(raw.is_admin),
+      wdac_posture_status: asStr(raw.wdac_posture_status, 'Not Enforced'),
+      policy_path: raw.policy_path ? asStr(raw.policy_path) : null,
+      message: asStr(raw.message, ''),
+    }
+  },
+
+  async getSurveillanceStatus(): Promise<SurveillanceStatus> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/surveillance`)
+    return {
+      active: Boolean(raw.active),
+      elevation_required: Boolean(raw.elevation_required),
+      clipboard_listener_active: Boolean(raw.clipboard_listener_active),
+      win32k_keylogger_mode: asStr(raw.win32k_keylogger_mode, 'polling'),
+      consent_watcher_active: Boolean(raw.consent_watcher_active),
+      rollback_sla_ms: asNum(raw.rollback_sla_ms, 50),
+      clipper_rollbacks: asNum(raw.clipper_rollbacks),
+      last_rollback_ms: raw.last_rollback_ms != null ? asNum(raw.last_rollback_ms) : null,
+      clickfix_armed: Boolean(raw.clickfix_armed),
+      clickfix_detections: asNum(raw.clickfix_detections),
+      keylogger_alerts: asNum(raw.keylogger_alerts),
+      consent_active_captures: Array.isArray(raw.consent_active_captures)
+        ? (raw.consent_active_captures as SurveillanceStatus['consent_active_captures'])
+        : [],
+      rollback_events: Array.isArray(raw.rollback_events)
+        ? (raw.rollback_events as SurveillanceStatus['rollback_events'])
+        : [],
+      clickfix_events: Array.isArray(raw.clickfix_events)
+        ? (raw.clickfix_events as SurveillanceStatus['clickfix_events'])
+        : [],
+      keylogger_events: Array.isArray(raw.keylogger_events)
+        ? (raw.keylogger_events as SurveillanceStatus['keylogger_events'])
+        : [],
+    }
+  },
+
+  async getAiStatus(probeLlm = false): Promise<AiStatusResponse> {
+    const suffix = probeLlm ? '?probe=true' : ''
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/ai/status${suffix}`)
+    return normalizeAiStatus(raw)
+  },
+
+  async runSigmergeBacktest(req: BacktestRequest): Promise<BacktestReport> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/ai/backtest`, {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+    return {
+      rule_id: asStr(raw.rule_id, ''),
+      rule_title: asStr(raw.rule_title, 'Untitled Rule'),
+      rule_type: asStr(raw.rule_type, 'sigma'),
+      tested_events: asNum(raw.tested_events),
+      fp_count: asNum(raw.fp_count ?? raw.false_positives),
+      false_positives: asNum(raw.false_positives ?? raw.fp_count),
+      fp: asNum(raw.fp ?? raw.fp_count),
+      zero_fp: Boolean(raw.zero_fp),
+      passed: Boolean(raw.passed),
+      armed: Boolean(raw.armed),
+      refinement_passes: asNum(raw.refinement_passes),
+      iterations_used: asNum(raw.iterations_used),
+      filter_benign_clauses: Array.isArray(raw.filter_benign_clauses)
+        ? raw.filter_benign_clauses.map(String)
+        : [],
+      elapsed_ms: asNum(raw.elapsed_ms),
+      sample_matches: Array.isArray(raw.sample_matches)
+        ? (raw.sample_matches as BacktestReport['sample_matches'])
+        : [],
+      refined_rule_content: raw.refined_rule_content ? asStr(raw.refined_rule_content) : null,
+      message: asStr(raw.message, ''),
+      audit_hash: raw.audit_hash ? asStr(raw.audit_hash) : null,
+    }
+  },
+
+  async getSensorStatus(): Promise<SensorStatusSnapshot> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/sensor/status`)
+    return {
+      backend: asStr(raw.backend, 'FallbackPollingBackend'),
+      active_backend: asStr(raw.active_backend, 'FallbackPollingBackend'),
+      wesp_ready: Boolean(raw.wesp_ready),
+      wesp_driver_present: Boolean(raw.wesp_driver_present),
+      wesp_status: asStr(raw.wesp_status, 'ready_not_installed'),
+      kernel_active: Boolean(raw.kernel_active),
+      etw_active: Boolean(raw.etw_active),
+      elevation_required: Boolean(raw.elevation_required),
+      fallback_mode: asStr(raw.fallback_mode, 'polling'),
+      evaluated: asNum(raw.evaluated),
+      dropped: asNum(raw.dropped),
+      fast_path_provenance: asNum(raw.fast_path_provenance),
+      full_inspect: asNum(raw.full_inspect),
+      drop_rate_pct: asNum(raw.drop_rate_pct),
+      drop_rate: asNum(raw.drop_rate),
+      prefilter_rules_count: asNum(raw.prefilter_rules_count),
+      decision_graph_depth: asNum(raw.decision_graph_depth),
+      decision_graph_nodes: asNum(raw.decision_graph_nodes),
+      safety_invariants_locked: Boolean(raw.safety_invariants_locked),
+      status_note: raw.status_note ? asStr(raw.status_note) : null,
+    }
+  },
+
+  async runAtomicBench(techniques?: string[]): Promise<AtomicBenchReport> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/bench/atomic`, {
+      method: 'POST',
+      body: JSON.stringify(techniques?.length ? { techniques } : {}),
+    })
+    const techRaw = Array.isArray(raw.techniques) ? raw.techniques : []
+    return {
+      suite: asStr(raw.suite, 'tracebox-atomic-v2'),
+      generated_at: asStr(raw.generated_at, new Date().toISOString()),
+      total_tests: asNum(raw.total_tests, techRaw.length),
+      total_techniques: asNum(raw.total_techniques, techRaw.length),
+      detected: asNum(raw.detected),
+      detected_count: asNum(raw.detected_count ?? raw.detected),
+      detection_pct: asNum(raw.detection_pct),
+      avg_mttd_ms: asNum(raw.avg_mttd_ms),
+      max_mttd_ms: asNum(raw.max_mttd_ms),
+      mttd_ms: asNum(raw.mttd_ms ?? raw.avg_mttd_ms),
+      false_positives: asNum(raw.false_positives),
+      fp_pct: asNum(raw.fp_pct),
+      passed: Boolean(raw.passed),
+      elapsed_ms: asNum(raw.elapsed_ms),
+      sandbox_isolated: Boolean(raw.sandbox_isolated),
+      techniques: techRaw.map((t) => {
+        const obj = (t ?? {}) as Record<string, unknown>
+        return {
+          technique_id: asStr(obj.technique_id),
+          name: asStr(obj.name),
+          tactic: asStr(obj.tactic),
+          detected: Boolean(obj.detected),
+          mttd_ms: asNum(obj.mttd_ms),
+          false_positives: asNum(obj.false_positives),
+          detail: asStr(obj.detail),
+        }
+      }),
+    }
+  },
+
+  async getForensicsExportMeta(): Promise<ForensicExportMeta> {
+    const raw = await fetchJson<Record<string, unknown>>(
+      `${TRACEBOX_BASE}/v2/forensics/export?format=meta`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ format: 'meta' }),
+      },
+    )
+    const entriesRaw = Array.isArray(raw.entries) ? raw.entries : []
+    return {
+      bundle_id: asStr(raw.bundle_id, 'tracebox-forensics'),
+      generated_at: asStr(raw.generated_at, new Date().toISOString()),
+      manifest_sha256: asStr(raw.manifest_sha256),
+      signature_sha256: asStr(raw.signature_sha256),
+      entry_count: asNum(raw.entry_count, entriesRaw.length),
+      entries: entriesRaw.map((e) => {
+        const obj = (e ?? {}) as Record<string, unknown>
+        return {
+          path: asStr(obj.path),
+          sha256: asStr(obj.sha256),
+          size_bytes: asNum(obj.size_bytes),
+        }
+      }),
+      total_bytes: asNum(raw.total_bytes),
+      audit_chain_valid: Boolean(raw.audit_chain_valid),
+      r5_sanitized: Boolean(raw.r5_sanitized),
+    }
+  },
+
+  async downloadForensicsZip(): Promise<{ blob: Blob; filename: string }> {
+    const res = await fetch(`${TRACEBOX_BASE}/v2/forensics/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ format: 'zip' }),
+    })
+    if (!res.ok) {
+      throw new Error(await res.text() || `HTTP ${res.status}`)
+    }
+    const cd = res.headers.get('content-disposition') ?? ''
+    const match = /filename="?([^";]+)"?/i.exec(cd)
+    const filename = match?.[1] || 'tracebox_forensics.zip'
+    const blob = await res.blob()
+    return { blob, filename }
+  },
+
+  async getEdrTelemetryMatrix(): Promise<EdrTelemetryScorecard> {
+    const raw = await fetchJson<Record<string, unknown>>(`${TRACEBOX_BASE}/v2/edr-telemetry`)
+    const entriesRaw = Array.isArray(raw.entries) ? raw.entries : []
+    const baseRaw = Array.isArray(raw.comparison_baseline) ? raw.comparison_baseline : []
+    return {
+      generated_at: asStr(raw.generated_at, new Date().toISOString()),
+      elevation_required: Boolean(raw.elevation_required),
+      etw_active: Boolean(raw.etw_active),
+      weighted_score_pct: asNum(raw.weighted_score_pct ?? raw.weighted_score),
+      weighted_score: asNum(raw.weighted_score ?? raw.weighted_score_pct),
+      total_categories: asNum(raw.total_categories, entriesRaw.length),
+      yes_count: asNum(raw.yes_count),
+      via_config_count: asNum(raw.via_config_count),
+      partial_count: asNum(raw.partial_count),
+      no_count: asNum(raw.no_count),
+      entries: entriesRaw.map((e, i) => {
+        const obj = (e ?? {}) as Record<string, unknown>
+        return {
+          id: asStr(obj.id, `edr_${i}`),
+          category: asStr(obj.category),
+          subcategory: asStr(obj.subcategory),
+          status: asStr(obj.status, 'Partial'),
+          weight: asNum(obj.weight, 1),
+          source_sensor: asStr(obj.source_sensor),
+          detail: asStr(obj.detail),
+        }
+      }),
+      comparison_baseline: baseRaw.map((b) => {
+        const obj = (b ?? {}) as Record<string, unknown>
+        return {
+          name: asStr(obj.name),
+          weighted_score_pct: asNum(obj.weighted_score_pct),
+          yes_count: asNum(obj.yes_count),
+          partial_count: asNum(obj.partial_count),
+          no_count: asNum(obj.no_count),
+        }
+      }),
+    }
   },
 }
 
@@ -1416,6 +1761,9 @@ function normalizeMemoryRegion(raw: Record<string, unknown>): MemoryRegionFindin
     shellcode_indicator: Boolean(raw.shellcode_indicator),
     reason: raw.reason ? asStr(raw.reason) : undefined,
     snippet_hex: raw.snippet_hex ? asStr(raw.snippet_hex) : undefined,
+    yara_ram_matches: Array.isArray(raw.yara_ram_matches)
+      ? raw.yara_ram_matches.map(String)
+      : undefined,
   }
 }
 
@@ -1561,6 +1909,25 @@ function normalizeProvenanceChain(raw: Record<string, unknown>, idx = 0): Proven
   }
 }
 
+function normalizeAttackStory(raw: Record<string, unknown>, idx = 0): AttackStory {
+  return {
+    story_id: asStr(raw.story_id, `story_${idx + 1}`),
+    title: asStr(raw.title, 'Attack Story'),
+    summary: asStr(raw.summary, ''),
+    root_process: asStr(raw.root_process, 'unknown'),
+    root_cause_node_id: asStr(raw.root_cause_node_id, ''),
+    community_id: asNum(raw.community_id),
+    qoa_score: asNum(raw.qoa_score),
+    risk_score: asNum(raw.risk_score),
+    severity: asStr(raw.severity, 'MEDIUM').toUpperCase(),
+    hop_count: asNum(raw.hop_count, 1),
+    mitre_techniques: Array.isArray(raw.mitre_techniques) ? raw.mitre_techniques.map(String) : [],
+    taints: Array.isArray(raw.taints) ? raw.taints.map(String) : [],
+    steiner_node_ids: Array.isArray(raw.steiner_node_ids) ? raw.steiner_node_ids.map(String) : [],
+    extraction_ms: asNum(raw.extraction_ms),
+  }
+}
+
 function normalizeSigmaRule(raw: Record<string, unknown>, idx = 0): SigmaRuleSummary {
   const logsource =
     raw.logsource && typeof raw.logsource === 'object'
@@ -1581,6 +1948,8 @@ function normalizeSigmaRule(raw: Record<string, unknown>, idx = 0): SigmaRuleSum
     enabled: raw.enabled !== false,
     description: raw.description ? asStr(raw.description) : undefined,
     status: raw.status ? asStr(raw.status) : undefined,
+    rule_type: raw.rule_type ? asStr(raw.rule_type) : undefined,
+    correlation_type: raw.correlation_type ? asStr(raw.correlation_type) : null,
   }
 }
 
@@ -1689,11 +2058,231 @@ function normalizePersistenceResponse(raw: Record<string, unknown>): Persistence
   }
 }
 
+function normalizeWfpStatus(raw: Record<string, unknown>): WfpStatusSnapshot {
+  const filtersRaw = Array.isArray(raw.active_filters) ? raw.active_filters : []
+  const dropsRaw = Array.isArray(raw.recent_drops) ? raw.recent_drops : []
+  return {
+    backend: asStr(raw.backend, 'netsh_fallback'),
+    session_active: Boolean(raw.session_active),
+    is_admin: Boolean(raw.is_admin),
+    net_events_subscribed: Boolean(raw.net_events_subscribed),
+    active_filter_count: asNum(raw.active_filter_count, filtersRaw.length),
+    total_rules_enforced: asNum(raw.total_rules_enforced),
+    total_drops_observed: asNum(raw.total_drops_observed),
+    tracebox_drops_observed: asNum(raw.tracebox_drops_observed),
+    avg_enforcement_ms: asNum(raw.avg_enforcement_ms),
+    last_enforcement_ms: raw.last_enforcement_ms != null ? asNum(raw.last_enforcement_ms) : null,
+    last_error: raw.last_error ? asStr(raw.last_error) : null,
+    active_filters: filtersRaw as WfpStatusSnapshot['active_filters'],
+    recent_drops: dropsRaw as WfpStatusSnapshot['recent_drops'],
+  }
+}
+
+function normalizeProcessIntegrity(raw: Record<string, unknown>): ProcessIntegrityVerdict {
+  return {
+    pid: asNum(raw.pid),
+    create_time_100ns: asNum(raw.create_time_100ns),
+    process_name: asStr(raw.process_name, 'unknown'),
+    exe_path: asStr(raw.exe_path, ''),
+    canonical_path_ok: Boolean(raw.canonical_path_ok),
+    signature_valid: Boolean(raw.signature_valid),
+    signer_cn: asStr(raw.signer_cn, 'Unsigned'),
+    peb_image_base_ok: Boolean(raw.peb_image_base_ok),
+    ppl_skipped: Boolean(raw.ppl_skipped),
+    unbacked_thread_count: asNum(raw.unbacked_thread_count),
+    untrusted_dlls: Array.isArray(raw.untrusted_dlls) ? raw.untrusted_dlls.map(String) : [],
+    cdp_flags_detected: Array.isArray(raw.cdp_flags_detected)
+      ? raw.cdp_flags_detected.map(String)
+      : [],
+    cdp_loopback_ports: Array.isArray(raw.cdp_loopback_ports)
+      ? raw.cdp_loopback_ports.map((p) => asNum(p))
+      : [],
+    parent_pid: asNum(raw.parent_pid),
+    parent_name: asStr(raw.parent_name, ''),
+    parent_sane: Boolean(raw.parent_sane),
+    trusted: Boolean(raw.trusted),
+    failure_reasons: Array.isArray(raw.failure_reasons) ? raw.failure_reasons.map(String) : [],
+    checked_at: asStr(raw.checked_at, ''),
+  }
+}
+
+function normalizeProfile99Status(raw: Record<string, unknown>): Profile99Status {
+  return {
+    armed: Boolean(raw.armed),
+    browser: asStr(raw.browser, 'Chrome/Edge/Brave'),
+    profile_dir: asStr(raw.profile_dir, ''),
+    files: Array.isArray(raw.files) ? raw.files.map(String) : [],
+    local_state_untouched: raw.local_state_untouched !== false,
+    alerts_count: asNum(raw.alerts_count),
+    last_trip_ts: raw.last_trip_ts ? asStr(raw.last_trip_ts) : null,
+    audit_hash: raw.audit_hash ? asStr(raw.audit_hash) : null,
+  }
+}
+
+function normalizeWireStatusV2(raw: Record<string, unknown>): WireStatusV2 {
+  return {
+    backend: asStr(raw.backend, 'SocketFallback'),
+    capture_mode: asStr(raw.capture_mode, 'SocketFallbackNeedsAdmin'),
+    elevation_required: Boolean(raw.elevation_required),
+    fallback_reason: raw.fallback_reason ? asStr(raw.fallback_reason) : null,
+    pktmon_active: Boolean(raw.pktmon_active),
+    sio_rcvall_active: Boolean(raw.sio_rcvall_active),
+    ipv6_supported: Boolean(raw.ipv6_supported),
+    wintun_supported: Boolean(raw.wintun_supported),
+    loopback_supported: Boolean(raw.loopback_supported),
+    dns_client_etw_active: Boolean(raw.dns_client_etw_active),
+    total_packets: asNum(raw.total_packets),
+    ipv4_packets: asNum(raw.ipv4_packets),
+    ipv6_packets: asNum(raw.ipv6_packets),
+    dropped_packets: asNum(raw.dropped_packets),
+    active_flows: asNum(raw.active_flows),
+    quic_v1_count: asNum(raw.quic_v1_count),
+    quic_v2_count: asNum(raw.quic_v2_count),
+    quic_initial_decrypted: asNum(raw.quic_initial_decrypted),
+    quic_decrypt_errors: asNum(raw.quic_decrypt_errors),
+    pqc_x25519mlkem768_count: asNum(raw.pqc_x25519mlkem768_count),
+    pqc_client_hellos: asNum(raw.pqc_client_hellos),
+    tcp_reassembled_client_hellos: asNum(raw.tcp_reassembled_client_hellos),
+    quic_reassembled_client_hellos: asNum(raw.quic_reassembled_client_hellos),
+    reassembly_buffer_cap_bytes: asNum(raw.reassembly_buffer_cap_bytes),
+    reassembly_active_streams: asNum(raw.reassembly_active_streams),
+    ja4_core_spec: asStr(raw.ja4_core_spec, 'JA4'),
+    ja4_count: asNum(raw.ja4_count),
+    ja4db_entries: asNum(raw.ja4db_entries),
+    ja4_mismatch_alerts: asNum(raw.ja4_mismatch_alerts),
+    lots_exfiltration_alerts: asNum(raw.lots_exfiltration_alerts),
+    shadow_doh_alerts: asNum(raw.shadow_doh_alerts),
+    rtt_proxy_anomalies: asNum(raw.rtt_proxy_anomalies),
+    max_rtt_ratio: asNum(raw.max_rtt_ratio),
+    avg_rtt_ratio: asNum(raw.avg_rtt_ratio),
+    alerts: Array.isArray(raw.alerts) ? (raw.alerts as WireStatusV2['alerts']) : [],
+    rtt_samples: Array.isArray(raw.rtt_samples) ? (raw.rtt_samples as WireStatusV2['rtt_samples']) : [],
+  }
+}
+
+function normalizeByovdStatus(raw: Record<string, unknown>): ByovdStatusResponse {
+  return {
+    scanned_at: asStr(raw.scanned_at, new Date().toISOString()),
+    loldrivers_index_count: asNum(raw.loldrivers_index_count),
+    loaded_drivers_count: asNum(raw.loaded_drivers_count),
+    suspicious_drivers_count: asNum(raw.suspicious_drivers_count),
+    byovd_alerts_count: asNum(raw.byovd_alerts_count),
+    hvci_enabled: Boolean(raw.hvci_enabled),
+    vbs_enabled: Boolean(raw.vbs_enabled),
+    vulnerable_driver_blocklist_enabled: Boolean(raw.vulnerable_driver_blocklist_enabled),
+    wdac_sipolicy_present: Boolean(raw.wdac_sipolicy_present),
+    wdac_driversipolicy_present: Boolean(raw.wdac_driversipolicy_present),
+    wdac_active_cip_count: asNum(raw.wdac_active_cip_count),
+    wdac_posture_status: asStr(raw.wdac_posture_status, 'Unknown'),
+    sipolicy_age_days: raw.sipolicy_age_days != null ? asNum(raw.sipolicy_age_days) : null,
+    loaded_drivers: Array.isArray(raw.loaded_drivers)
+      ? (raw.loaded_drivers as ByovdStatusResponse['loaded_drivers'])
+      : [],
+    byovd_alerts: Array.isArray(raw.byovd_alerts)
+      ? (raw.byovd_alerts as ByovdStatusResponse['byovd_alerts'])
+      : [],
+    recent_driver_events: Array.isArray(raw.recent_driver_events)
+      ? (raw.recent_driver_events as ByovdStatusResponse['recent_driver_events'])
+      : [],
+  }
+}
+
+function normalizeAiStatus(raw: Record<string, unknown>): AiStatusResponse {
+  const inlineRaw =
+    raw.inline_classifier && typeof raw.inline_classifier === 'object'
+      ? (raw.inline_classifier as Record<string, unknown>)
+      : {}
+  const mlpRaw =
+    raw.provenance_mlp && typeof raw.provenance_mlp === 'object'
+      ? (raw.provenance_mlp as Record<string, unknown>)
+      : {}
+  const llmRaw =
+    raw.llm_bridge && typeof raw.llm_bridge === 'object'
+      ? (raw.llm_bridge as Record<string, unknown>)
+      : {}
+  const sigRaw =
+    raw.sigmerge && typeof raw.sigmerge === 'object'
+      ? (raw.sigmerge as Record<string, unknown>)
+      : {}
+
+  return {
+    enabled: raw.enabled !== false,
+    ready: raw.ready !== false,
+    offline: raw.offline !== false,
+    backend: asStr(raw.backend, 'deterministic_inline'),
+    mode: asStr(raw.mode, 'inline_ml'),
+    model_bytes: asNum(raw.model_bytes),
+    footprint_mb: asNum(raw.footprint_mb),
+    avg_latency_ms: asNum(raw.avg_latency_ms),
+    last_latency_ms: asNum(raw.last_latency_ms),
+    classifications_total: asNum(raw.classifications_total),
+    inline_error: asStr(raw.inline_error, ''),
+    inline_classifier: {
+      enabled: inlineRaw.enabled !== false,
+      ready: inlineRaw.ready !== false,
+      backend: asStr(inlineRaw.backend, 'deterministic_char_ngram'),
+      cmdline_model: asStr(inlineRaw.cmdline_model, 'CmdlineHazardNet-v2'),
+      provenance_mlp_model: asStr(inlineRaw.provenance_mlp_model, 'ProvenanceMlp-v2'),
+      max_input_bytes: asNum(inlineRaw.max_input_bytes, 4096),
+      model_bytes: asNum(inlineRaw.model_bytes),
+      footprint_mb: asNum(inlineRaw.footprint_mb),
+      classifications_total: asNum(inlineRaw.classifications_total),
+      cmdline_malicious_hits: asNum(inlineRaw.cmdline_malicious_hits),
+      provenance_mlp_anomalies: asNum(inlineRaw.provenance_mlp_anomalies),
+      avg_latency_ms: asNum(inlineRaw.avg_latency_ms),
+      last_latency_ms: asNum(inlineRaw.last_latency_ms),
+      inline_error: asStr(inlineRaw.inline_error, ''),
+    },
+    provenance_mlp: {
+      enabled: mlpRaw.enabled !== false,
+      model: asStr(mlpRaw.model, 'ProvenanceMlp-v2'),
+      architecture: asStr(mlpRaw.architecture, '16->32->1'),
+      weights_bytes: asNum(mlpRaw.weights_bytes),
+      vectors_scored: asNum(mlpRaw.vectors_scored),
+      anomalies_detected: asNum(mlpRaw.anomalies_detected),
+      max_score: asNum(mlpRaw.max_score),
+    },
+    llm_bridge: {
+      mode: asStr(llmRaw.mode, 'dormant'),
+      probing_on_demand: Boolean(llmRaw.probing_on_demand),
+      idle_ram_mb: asNum(llmRaw.idle_ram_mb),
+      discovered: Boolean(llmRaw.discovered),
+      discovered_provider: llmRaw.discovered_provider ? asStr(llmRaw.discovered_provider) : null,
+      endpoint: llmRaw.endpoint ? asStr(llmRaw.endpoint) : null,
+      active_model: llmRaw.active_model ? asStr(llmRaw.active_model) : null,
+      available_models: Array.isArray(llmRaw.available_models)
+        ? llmRaw.available_models.map(String)
+        : [],
+      cloud_configured: Boolean(llmRaw.cloud_configured),
+      offline_fallback: llmRaw.offline_fallback !== false,
+      endpoints_probed: Array.isArray(llmRaw.endpoints_probed)
+        ? llmRaw.endpoints_probed.map(String)
+        : [],
+      last_probe_ts: llmRaw.last_probe_ts ? asStr(llmRaw.last_probe_ts) : null,
+    },
+    sigmerge: {
+      ready: sigRaw.ready !== false,
+      max_refinement_passes: asNum(sigRaw.max_refinement_passes, 3),
+      backtests_total: asNum(sigRaw.backtests_total),
+      passed_backtests: asNum(sigRaw.passed_backtests),
+      armed_rules: asNum(sigRaw.armed_rules),
+      rejected_rules: asNum(sigRaw.rejected_rules),
+      archived_telemetry_events: asNum(sigRaw.archived_telemetry_events),
+      retention_window_hours: asNum(sigRaw.retention_window_hours, 24),
+      last_backtest_ms: asNum(sigRaw.last_backtest_ms),
+      last_armed: Boolean(sigRaw.last_armed),
+    },
+    recent_classifications: Array.isArray(raw.recent_classifications)
+      ? (raw.recent_classifications as AiStatusResponse['recent_classifications'])
+      : [],
+  }
+}
+
 export function getWebSocketUrls(): string[] {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const host = window.location.host
   const primary = `${proto}//${host}/ws/live`
-  const direct = 'ws://127.0.0.1:8787/ws/live'
+  const direct = 'ws://127.0.0.1:5178/ws/live'
   return primary === direct ? [primary] : [primary, direct]
 }
 
@@ -1906,7 +2495,7 @@ function normalizeEngineSupervisor(raw?: Record<string, unknown> | null): Engine
     status: asStr(src.status, 'unknown'),
     managed_by_rust: Boolean(src.managed_by_rust),
     engine_pid: asNullableNum(src.engine_pid),
-    engine_url: asStr(src.engine_url, 'http://127.0.0.1:8787'),
+    engine_url: asStr(src.engine_url, 'http://127.0.0.1:5178'),
     restarts: asNum(src.restarts),
     last_health_ok: Boolean(src.last_health_ok),
     uptime_secs: asNum(src.uptime_secs),
@@ -1916,7 +2505,7 @@ function normalizeEngineSupervisor(raw?: Record<string, unknown> | null): Engine
 function normalizeDesktopStatus(raw: Record<string, unknown>): DesktopStatus {
   return {
     runtime: asStr(raw.runtime, 'rust-native'),
-    app_version: asStr(raw.app_version, '4.0.0'),
+    app_version: asStr(raw.app_version, '2.0.0'),
     pid: asNullableNum(raw.pid),
     tray_active: Boolean(raw.tray_active),
     window_visible: raw.window_visible !== false,
@@ -1932,7 +2521,7 @@ function normalizeDesktopStatus(raw: Record<string, unknown>): DesktopStatus {
 
 const DEV_FALLBACK_DESKTOP_STATUS: DesktopStatus = {
   runtime: 'web-dev',
-  app_version: '4.0.0',
+  app_version: '2.0.0',
   pid: null,
   tray_active: false,
   window_visible: true,
@@ -1942,7 +2531,7 @@ const DEV_FALLBACK_DESKTOP_STATUS: DesktopStatus = {
     status: 'external',
     managed_by_rust: false,
     engine_pid: null,
-    engine_url: 'http://127.0.0.1:8787',
+    engine_url: 'http://127.0.0.1:5178',
     restarts: 0,
     last_health_ok: true,
     uptime_secs: 0,
@@ -2037,6 +2626,73 @@ export const mullvadApi = {
       body: JSON.stringify(req),
     })
     return normalizeMullvadCommandResponse(raw)
+  },
+
+  async getSplitProxy(): Promise<SplitProxyStatus> {
+    const raw = await fetchJsonRecord(`${MULLVAD_BASE}/split-proxy`)
+    return {
+      enabled: Boolean(raw.enabled),
+      bind_addr: asStr(raw.bind_addr, '127.0.0.1'),
+      socks5_port: asNum(raw.socks5_port, 1080),
+      http_port: asNum(raw.http_port, 8118),
+      http_connect_port: asNum(raw.http_connect_port ?? raw.http_port, 8118),
+      split_dns_port: asNum(raw.split_dns_port, 5353),
+      socks5_addr: asStr(raw.socks5_addr, '127.0.0.1:1080'),
+      http_addr: asStr(raw.http_addr, '127.0.0.1:8118'),
+      split_dns_addr: asStr(raw.split_dns_addr, '127.0.0.1:5353'),
+      pac_url: asStr(raw.pac_url, '/proxy.pac'),
+      domains: Array.isArray(raw.domains) ? raw.domains.map(String) : [],
+      bypass_domains: Array.isArray(raw.bypass_domains) ? raw.bypass_domains.map(String) : [],
+      upstream_dns: asStr(raw.upstream_dns, '10.64.0.1:53'),
+      mullvad_app_excluded: Boolean(raw.mullvad_app_excluded),
+      mullvad_exclusion_status: asStr(raw.mullvad_exclusion_status, 'not_applied'),
+      active_connections: asNum(raw.active_connections),
+      total_connections: asNum(raw.total_connections),
+      ssrf_blocked_count: asNum(raw.ssrf_blocked_count),
+      allowlist_blocked_count: asNum(raw.allowlist_blocked_count),
+      bytes_proxied: asNum(raw.bytes_proxied),
+      dns_queries_resolved: asNum(raw.dns_queries_resolved),
+      dns_queries_refused: asNum(raw.dns_queries_refused),
+    }
+  },
+
+  async updateSplitProxy(req: SplitProxyUpdateRequest): Promise<SplitProxyStatus> {
+    const raw = await fetchJsonRecord(`${MULLVAD_BASE}/split-proxy`, {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+    return {
+      enabled: Boolean(raw.enabled),
+      bind_addr: asStr(raw.bind_addr, '127.0.0.1'),
+      socks5_port: asNum(raw.socks5_port, 1080),
+      http_port: asNum(raw.http_port, 8118),
+      http_connect_port: asNum(raw.http_connect_port ?? raw.http_port, 8118),
+      split_dns_port: asNum(raw.split_dns_port, 5353),
+      socks5_addr: asStr(raw.socks5_addr, '127.0.0.1:1080'),
+      http_addr: asStr(raw.http_addr, '127.0.0.1:8118'),
+      split_dns_addr: asStr(raw.split_dns_addr, '127.0.0.1:5353'),
+      pac_url: asStr(raw.pac_url, '/proxy.pac'),
+      domains: Array.isArray(raw.domains) ? raw.domains.map(String) : [],
+      bypass_domains: Array.isArray(raw.bypass_domains) ? raw.bypass_domains.map(String) : [],
+      upstream_dns: asStr(raw.upstream_dns, '10.64.0.1:53'),
+      mullvad_app_excluded: Boolean(raw.mullvad_app_excluded),
+      mullvad_exclusion_status: asStr(raw.mullvad_exclusion_status, 'not_applied'),
+      active_connections: asNum(raw.active_connections),
+      total_connections: asNum(raw.total_connections),
+      ssrf_blocked_count: asNum(raw.ssrf_blocked_count),
+      allowlist_blocked_count: asNum(raw.allowlist_blocked_count),
+      bytes_proxied: asNum(raw.bytes_proxied),
+      dns_queries_resolved: asNum(raw.dns_queries_resolved),
+      dns_queries_refused: asNum(raw.dns_queries_refused),
+    }
+  },
+
+  async getSplitProxyPac(): Promise<string> {
+    const res = await fetch(`${MULLVAD_BASE}/split-proxy/pac`)
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`)
+    }
+    return res.text()
   },
 }
 

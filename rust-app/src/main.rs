@@ -1,12 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod autostart;
-mod engine;
-mod icon;
-mod mullvad;
-mod server;
-mod tray;
-
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -29,18 +22,18 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use tao::platform::windows::WindowExtWindows;
 
-use crate::engine::{resolve_project_root, TraceboxEngine};
-use crate::icon::{build_window_icon, ShieldState};
-use crate::mullvad::{DnsUpdateRequest, MullvadController, SettingsUpdateRequest};
-use crate::server::{AppState, UiCommand, SERVER_BIND_ADDR};
-use crate::tray::{
+use tracebox::autostart;
+use tracebox::engine::{resolve_project_root, TraceboxEngine};
+use tracebox::icon::{build_window_icon, ShieldState};
+use tracebox::mullvad::{DnsUpdateRequest, MullvadController, SettingsUpdateRequest};
+use tracebox::server::{self, resolve_bind_addr, AppState, UiCommand};
+use tracebox::tray::{
     TraceboxTray, TraySnapshot, ID_AUTOSTART, ID_MULLVAD_CONNECT, ID_MULLVAD_DISCONNECT,
     ID_MULLVAD_DNS_SHIELD, ID_MULLVAD_LOCKDOWN, ID_MULLVAD_PQ_DAITA, ID_MULLVAD_RECONNECT,
     ID_OPEN_BROWSER, ID_OPEN_WINDOW, ID_QUIT, ID_RESTART_ENGINE,
 };
 
-const WINDOW_TITLE: &str = "tracebox v1.0 — Pure Rust Kernel EDR, Credential Guard & Mullvad";
-const APP_URL: &str = "http://127.0.0.1:5178";
+const WINDOW_TITLE: &str = "tracebox v2.0 — Pure Rust Kernel EDR, Credential Guard & Mullvad";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -114,14 +107,226 @@ impl SingleInstanceGuard {
     }
 }
 
-/// Signals an already-running instance on 127.0.0.1:5178 to pop its native WebView2 window to the foreground.
-fn notify_existing_instance_show() {
-    if let Ok(addr) = SERVER_BIND_ADDR.parse::<SocketAddr>() {
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn parse_cli_port(args: &[String]) -> Option<u16> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if let Some(rest) = arg.strip_prefix("--port=") {
+            if let Ok(port) = rest.trim().parse::<u16>() {
+                return Some(port);
+            }
+        } else if arg.eq_ignore_ascii_case("--port") {
+            if let Some(next) = iter.next() {
+                if let Ok(port) = next.trim().parse::<u16>() {
+                    return Some(port);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn attach_parent_console_if_available() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_available() {}
+
+fn try_dispatch_cli_subcommand(args: &[String]) -> Option<i32> {
+    let sub = args.get(1)?.trim();
+    if !matches!(sub, "bench" | "telemetry" | "export-forensics") {
+        return None;
+    }
+
+    attach_parent_console_if_available();
+    let rest = &args[2..];
+
+    match sub {
+        "bench" => {
+            let mut has_atomic = false;
+            let mut as_json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--atomic" => has_atomic = true,
+                    "--json" => as_json = true,
+                    other => {
+                        eprintln!("Unknown bench flag: {other}");
+                        return Some(1);
+                    }
+                }
+            }
+            if !has_atomic {
+                eprintln!("Usage: tracebox bench --atomic [--json]");
+                return Some(1);
+            }
+            match tracebox::engine::bench::run_atomic_benchmark(None, None) {
+                Ok(report) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        print!("{}", tracebox::engine::bench::format_bench_table(&report));
+                    }
+                    Some(if report.passed { 0 } else { 1 })
+                }
+                Err((_, msg)) => {
+                    eprintln!(
+                        "{}",
+                        tracebox::engine::sigmerge::sanitize_r5_text(&msg)
+                    );
+                    Some(1)
+                }
+            }
+        }
+        "telemetry" => {
+            let mut has_matrix = false;
+            let mut as_json = false;
+            let mut as_markdown = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--matrix" => has_matrix = true,
+                    "--json" => as_json = true,
+                    "--markdown" => as_markdown = true,
+                    other => {
+                        eprintln!("Unknown telemetry flag: {other}");
+                        return Some(1);
+                    }
+                }
+            }
+            if !has_matrix {
+                eprintln!("Usage: tracebox telemetry --matrix [--json | --markdown]");
+                return Some(1);
+            }
+            if as_json && as_markdown {
+                eprintln!("Conflicting flags: specify either --json or --markdown, not both.");
+                return Some(1);
+            }
+            let root = resolve_project_root();
+            let scorecard =
+                tracebox::engine::edr_telemetry::evaluate_edr_telemetry_standalone(&root);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&scorecard).unwrap_or_else(|_| "{}".into())
+                );
+            } else if as_markdown {
+                print!(
+                    "{}",
+                    tracebox::engine::edr_telemetry::format_telemetry_markdown(&scorecard)
+                );
+            } else {
+                print!(
+                    "{}",
+                    tracebox::engine::edr_telemetry::format_telemetry_table(&scorecard)
+                );
+            }
+            Some(0)
+        }
+        "export-forensics" => {
+            let mut out_path: Option<PathBuf> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if let Some(val) = arg.strip_prefix("--out=") {
+                    if val.trim().is_empty() {
+                        eprintln!("--out requires a non-empty file path");
+                        return Some(1);
+                    }
+                    out_path = Some(PathBuf::from(val.trim()));
+                } else if arg == "--out" {
+                    i += 1;
+                    let Some(next) = rest.get(i) else {
+                        eprintln!("--out requires a destination .zip file path");
+                        return Some(1);
+                    };
+                    if next.trim().is_empty() || next.starts_with("--") {
+                        eprintln!("--out requires a valid destination .zip file path");
+                        return Some(1);
+                    }
+                    out_path = Some(PathBuf::from(next.trim()));
+                } else {
+                    eprintln!("Unknown export-forensics flag: {arg}");
+                    return Some(1);
+                }
+                i += 1;
+            }
+            let Some(dest) = out_path else {
+                eprintln!("Usage: tracebox export-forensics --out <path.zip>");
+                return Some(1);
+            };
+            if dest.is_dir() {
+                eprintln!("Destination path is a directory; expected a .zip file path.");
+                return Some(1);
+            }
+            if let Some(parent) = dest.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        eprintln!(
+                            "Failed to create output directory: {}",
+                            tracebox::engine::sigmerge::sanitize_r5_text(&e.to_string())
+                        );
+                        return Some(1);
+                    }
+                }
+            }
+            let root = resolve_project_root();
+            match tracebox::engine::forensic_export::build_forensic_zip_bundle_standalone(&root) {
+                Ok((zip_bytes, meta)) => {
+                    if let Err(e) = std::fs::write(&dest, &zip_bytes) {
+                        eprintln!(
+                            "Failed writing forensic bundle: {}",
+                            tracebox::engine::sigmerge::sanitize_r5_text(&e.to_string())
+                        );
+                        return Some(1);
+                    }
+                    println!(
+                        "Exported signed forensic bundle (entries={}, bytes={}, manifest_sha256={})",
+                        meta.entry_count, meta.total_bytes, meta.manifest_sha256
+                    );
+                    Some(0)
+                }
+                Err(msg) => {
+                    eprintln!(
+                        "Forensic export failed: {}",
+                        tracebox::engine::sigmerge::sanitize_r5_text(&msg)
+                    );
+                    Some(1)
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Signals an already-running instance on `bind_addr` to pop its native WebView2 window to the foreground.
+fn notify_existing_instance_show(bind_addr: &str) {
+    if let Ok(addr) = bind_addr.parse::<SocketAddr>() {
+        if addr.port() == 0 {
+            return;
+        }
         if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            let _ = stream.write_all(
-                b"POST /api/desktop/show HTTP/1.1\r\nHost: 127.0.0.1:5178\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            let req = format!(
+                "POST /api/desktop/show HTTP/1.1\r\nHost: {bind_addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
+            let _ = stream.write_all(req.as_bytes());
             let _ = stream.flush();
         }
     }
@@ -206,8 +411,10 @@ fn center_window_on_primary_monitor(window: &Window) {
 }
 
 fn webview_data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
+    let base = std::env::var_os("TRACEBOX_ROOT")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("Tracebox").join("WebView2");
     let _ = std::fs::create_dir_all(&dir);
@@ -244,20 +451,38 @@ fn spawn_tray_refresh_once(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(exit_code) = try_dispatch_cli_subcommand(&args) {
+        std::process::exit(exit_code);
+    }
     let start_minimized = args.iter().any(|a| {
         a.eq_ignore_ascii_case("--minimized")
             || a.eq_ignore_ascii_case("-m")
             || a.eq_ignore_ascii_case("/minimized")
     });
+    let headless = env_truthy("TRACEBOX_HEADLESS")
+        || args.iter().any(|a| a.eq_ignore_ascii_case("--headless"));
+    let skip_mutex = env_truthy("TRACEBOX_SKIP_MUTEX")
+        || args.iter().any(|a| a.eq_ignore_ascii_case("--skip-mutex"));
+    let cli_port = parse_cli_port(&args);
+    let bind_addr = resolve_bind_addr(cli_port);
+    let mut app_url = format!("http://{bind_addr}");
 
-    // Enforce Single-Instance Windows Named Mutex
-    let _single_instance = match SingleInstanceGuard::acquire() {
-        Some(guard) => guard,
-        None => {
-            if !start_minimized {
-                notify_existing_instance_show();
+    if headless {
+        attach_parent_console_if_available();
+    }
+
+    // Enforce Single-Instance Windows Named Mutex (skippable for isolated E2E runs)
+    let _single_instance = if skip_mutex {
+        None
+    } else {
+        match SingleInstanceGuard::acquire() {
+            Some(guard) => Some(guard),
+            None => {
+                if !start_minimized && !headless {
+                    notify_existing_instance_show(&bind_addr);
+                }
+                return;
             }
-            return;
         }
     };
 
@@ -270,9 +495,11 @@ fn main() {
 
     let project_root = resolve_project_root();
     info!(
-        "Starting tracebox v1.0 100% Pure Rust (project_root={}, minimized={})",
+        "Starting tracebox v2.0 100% Pure Rust (project_root={}, minimized={}, headless={}, bind={})",
         project_root.display(),
-        start_minimized
+        start_minimized,
+        headless,
+        bind_addr
     );
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -281,12 +508,9 @@ fn main() {
         .expect("Failed to initialize Tokio runtime");
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    let window_visible = Arc::new(AtomicBool::new(!start_minimized));
+    let window_visible = Arc::new(AtomicBool::new(!start_minimized && !headless));
     let tray_active = Arc::new(AtomicBool::new(false));
     let started_at = Instant::now();
-
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
 
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -297,12 +521,46 @@ fn main() {
         .expect("Failed to initialize 100% Pure Rust TraceboxEngine");
     let mullvad = MullvadController::new(&project_root);
 
-    // Launch all pure-Rust background loops + Win32 EvtSubscribe Sysmon push + in-process Threat->Mullvad guard
+    // Launch all pure-Rust background loops + Win32 EvtSubscribe Sysmon push + unified ETW + WFP + Threat->Mullvad guard
     {
         let _enter = rt.enter();
         engine.start(Arc::clone(&shutdown));
         mullvad.spawn_threat_defense_loop(Arc::clone(&engine), Arc::clone(&shutdown));
     }
+
+    if headless {
+        let app_state = Arc::new(AppState {
+            engine: Arc::clone(&engine),
+            mullvad: Arc::clone(&mullvad),
+            started_at,
+            window_visible: Arc::clone(&window_visible),
+            tray_active: Arc::clone(&tray_active),
+            ui_dispatch: Arc::new(|_| {}),
+        });
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        rt.spawn(server::run_server_on_with_addr(
+            Arc::clone(&app_state),
+            bind_addr.clone(),
+            ready_tx,
+        ));
+        match rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), ready_rx).await }) {
+            Ok(Ok(Ok(actual))) => info!("Headless embedded server ready on http://{actual}"),
+            Ok(Ok(Err(e))) => warn!("Headless server bind warning: {e}"),
+            _ => warn!("Timed out waiting for headless Axum bind notification"),
+        }
+
+        rt.block_on(async {
+            let _ = tokio::signal::ctrl_c().await;
+        });
+        info!("Shutdown signal received in headless mode; stopping tracebox v2.0 cleanly");
+        shutdown.store(true, Ordering::Relaxed);
+        engine.shutdown_sync();
+        return;
+    }
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
 
     let ui_proxy = proxy.clone();
 
@@ -321,11 +579,18 @@ fn main() {
         }),
     });
 
-    // Bind native Rust Axum server on 127.0.0.1:5178 before loading WebView2
+    // Bind native Rust Axum server before loading WebView2
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    rt.spawn(server::run_server(Arc::clone(&app_state), ready_tx));
+    rt.spawn(server::run_server_on_with_addr(
+        Arc::clone(&app_state),
+        bind_addr.clone(),
+        ready_tx,
+    ));
     match rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), ready_rx).await }) {
-        Ok(Ok(Ok(()))) => info!("Embedded server ready on {APP_URL}"),
+        Ok(Ok(Ok(actual))) => {
+            app_url = format!("http://{actual}");
+            info!("Embedded server ready on {app_url}");
+        }
         Ok(Ok(Err(e))) => warn!("Server bind warning: {e}"),
         _ => warn!("Timed out waiting for Axum bind notification"),
     }
@@ -343,10 +608,10 @@ fn main() {
     apply_dark_titlebar(&window);
     center_window_on_primary_monitor(&window);
 
-    // Embedded Edge WebView2 pointed directly at 127.0.0.1:5178 with #0A0B0D matte-carbon canvas
+    // Embedded Edge WebView2 pointed directly at bind_addr with #0A0B0D matte-carbon canvas
     let mut web_context = WebContext::new(Some(webview_data_dir()));
     let _webview = WebViewBuilder::with_web_context(&mut web_context)
-        .with_url(APP_URL)
+        .with_url(&app_url)
         .with_background_color((10, 11, 13, 255))
         .build(&window)
         .expect("Failed to initialize Edge WebView2 runtime");
@@ -442,7 +707,7 @@ fn main() {
                     show_and_focus_window(&window, &window_visible);
                 }
                 ID_OPEN_BROWSER => {
-                    open_in_default_browser(APP_URL);
+                    open_in_default_browser(&app_url);
                 }
                 ID_MULLVAD_CONNECT => {
                     let m = Arc::clone(&mullvad);

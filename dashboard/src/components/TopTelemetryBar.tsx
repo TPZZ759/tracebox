@@ -16,14 +16,19 @@ import type {
   ActiveTab,
   AuditEntry,
   AuditVerifyResult,
+  ByovdStatusResponse,
   CredentialVaultStatus,
   DesktopStatus,
+  EtwSpineStatus,
   FrontierStatus,
   HostInfo,
   KernelPosture,
   LiveMetrics,
   MullvadStatus,
+  SensorStatusSnapshot,
+  SurveillanceStatus,
   ThreatHuntSubView,
+  WfpStatusSnapshot,
   WireDpiSnapshot,
 } from '../types'
 import {
@@ -47,6 +52,11 @@ interface TopTelemetryBarProps {
   desktopStatus?: DesktopStatus | null
   credentialGuard?: CredentialVaultStatus | null
   wireDpi?: WireDpiSnapshot | null
+  wfpStatus?: WfpStatusSnapshot | null
+  etwStatus?: EtwSpineStatus | null
+  sensorStatus?: SensorStatusSnapshot | null
+  byovdStatus?: ByovdStatusResponse | null
+  surveillanceStatus?: SurveillanceStatus | null
   wsStatus: 'connected' | 'connecting' | 'disconnected'
   armedPolicyCount: number
   auditResult: AuditVerifyResult | null
@@ -157,6 +167,11 @@ export function TopTelemetryBar({
   desktopStatus,
   credentialGuard,
   wireDpi,
+  wfpStatus,
+  etwStatus,
+  sensorStatus,
+  byovdStatus,
+  surveillanceStatus,
   wsStatus,
   armedPolicyCount,
   auditResult,
@@ -215,10 +230,10 @@ export function TopTelemetryBar({
         ? 'nominal'
         : 'neutral'
 
-  const isPureRust = desktopStatus?.runtime === 'pure-rust'
+  const isPureRust = desktopStatus?.runtime === 'pure-rust' || desktopStatus?.runtime === 'rust-native'
   const brandBadgeText = isPureRust
-    ? `v${desktopStatus?.app_version || '1.0.0'} · RUST`
-    : 'v1.0 LIVE'
+    ? `v${desktopStatus?.app_version || '2.0.0'} · RUST`
+    : 'v2.0 LIVE'
   const mullvadTabBadge = deriveMullvadTabBadge(mullvadStatus)
   const mullvadPosture = deriveMullvadPosture(mullvadStatus)
 
@@ -690,6 +705,57 @@ export function TopTelemetryBar({
               title={mullvadPosture.title}
               onClick={() => onTabChange('mullvad')}
             />
+            <PosturePill
+              label="WFP"
+              status={wfpStatus?.session_active ? 'NATIVE' : 'FALLBACK'}
+              active={Boolean(wfpStatus?.session_active)}
+              title={`Windows Filtering Platform backend: ${wfpStatus?.backend || 'netsh_fallback'} (${wfpStatus?.active_filter_count ?? 0} filters)`}
+              onClick={() => onTabChange('network')}
+            />
+            <PosturePill
+              label="ETW SPINE"
+              status={etwStatus?.active ? `${etwStatus.providers_active.length} PROV` : 'POLL'}
+              active={Boolean(etwStatus?.active)}
+              title={`Unified ETW Spine: ${etwStatus?.events_total ?? 0} events · mode ${etwStatus?.fallback_mode || 'polling'}`}
+              onClick={() => onTabChange('deception')}
+            />
+            <PosturePill
+              label="SENSOR"
+              status={sensorStatus ? `${sensorStatus.drop_rate_pct.toFixed(0)}% DROP` : 'READY'}
+              active={Boolean(sensorStatus?.safety_invariants_locked)}
+              title={`Sensor backend: ${sensorStatus?.active_backend || 'FallbackPollingBackend'} · WESP: ${sensorStatus?.wesp_status || 'ready_not_installed'}`}
+              onClick={() => onOpenThreatHunt('sigma')}
+            />
+            {byovdStatus && (
+              <PosturePill
+                label="BYOVD/WDAC"
+                status={
+                  byovdStatus.suspicious_drivers_count > 0
+                    ? `${byovdStatus.suspicious_drivers_count} HIT`
+                    : byovdStatus.hvci_enabled
+                      ? 'HVCI ON'
+                      : 'AUDIT'
+                }
+                active={byovdStatus.suspicious_drivers_count === 0 && byovdStatus.hvci_enabled}
+                alert={byovdStatus.suspicious_drivers_count > 0}
+                title={`BYOVD LOLDrivers (${byovdStatus.loldrivers_index_count} sigs) · WDAC: ${byovdStatus.wdac_posture_status}`}
+                onClick={() => onOpenThreatHunt('persistence')}
+              />
+            )}
+            {surveillanceStatus && (
+              <PosturePill
+                label="GUARD"
+                status={
+                  surveillanceStatus.clipper_rollbacks + surveillanceStatus.clickfix_detections > 0
+                    ? `${surveillanceStatus.clipper_rollbacks + surveillanceStatus.clickfix_detections} BLOCKED`
+                    : 'ARMED'
+                }
+                active={surveillanceStatus.active}
+                alert={surveillanceStatus.keylogger_alerts > 0}
+                title={`Anti-Surveillance Guard: ${surveillanceStatus.clipper_rollbacks} clipper rollbacks · ${surveillanceStatus.clickfix_detections} ClickFix blocks`}
+                onClick={() => onTabChange('deception')}
+              />
+            )}
             {desktopStatus?.tray_active && (
               <PosturePill
                 label="RUST TRAY"

@@ -114,7 +114,7 @@ fn encode_rgba_as_ico(rgba: &[u8], size: u32) -> Vec<u8> {
     let width = size;
     let height = size;
     let xor_size = width * height * 4;
-    let and_row_bytes = ((width + 31) / 32) * 4;
+    let and_row_bytes = width.div_ceil(32) * 4;
     let and_size = and_row_bytes * height;
     let dib_header_size = 40u32;
     let image_bytes_size = dib_header_size + xor_size + and_size;
@@ -191,10 +191,10 @@ fn main() {
     {
         let mut res = winres::WindowsResource::new();
         res.set_icon(ico_path.to_str().unwrap_or_default());
-        res.set("ProductName", "tracebox v1.0");
+        res.set("ProductName", "tracebox v2.0");
         res.set(
             "FileDescription",
-            "tracebox v1.0 — Frontier Kernel EDR & Mullvad VPN",
+            "tracebox v2.0 — Frontier Kernel EDR & Mullvad VPN",
         );
         res.set("LegalCopyright", "tracebox");
         if let Err(e) = res.compile() {

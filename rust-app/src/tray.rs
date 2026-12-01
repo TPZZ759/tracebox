@@ -79,23 +79,23 @@ impl TraySnapshot {
         let raw_tooltip = if critical_alert {
             if status.connected {
                 format!(
-                    "tracebox v1.0 | CRITICAL ALERT | Mullvad: Connected ({})",
+                    "tracebox v2.0 | CRITICAL ALERT | Mullvad: Connected ({})",
                     status.hostname.as_deref().unwrap_or("active")
                 )
             } else {
-                "tracebox v1.0 | CRITICAL ALERT | Mullvad: Disconnected".to_string()
+                "tracebox v2.0 | CRITICAL ALERT | Mullvad: Disconnected".to_string()
             }
         } else if status.connected {
             format!(
-                "tracebox v1.0 | Mullvad: Connected ({})",
+                "tracebox v2.0 | Mullvad: Connected ({})",
                 status.hostname.as_deref().unwrap_or("active")
             )
         } else if status.connecting {
-            "tracebox v1.0 | Mullvad: Connecting...".to_string()
+            "tracebox v2.0 | Mullvad: Connecting...".to_string()
         } else if status.blocked {
-            "tracebox v1.0 | Mullvad: Lockdown Blocked".to_string()
+            "tracebox v2.0 | Mullvad: Lockdown Blocked".to_string()
         } else {
-            "tracebox v1.0 | Mullvad: Disconnected".to_string()
+            "tracebox v2.0 | Mullvad: Disconnected".to_string()
         };
 
         // Windows NOTIFYICONDATAW tooltip limit is 127 UTF-16 chars
@@ -213,7 +213,7 @@ impl TraceboxTray {
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("tracebox v1.0 | Starting...")
+            .with_tooltip("tracebox v2.0 | Starting...")
             .with_icon(icon)
             .build()
             .map_err(|e| format!("Failed to build Windows tray icon: {e}"))?;

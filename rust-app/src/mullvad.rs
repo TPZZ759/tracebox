@@ -511,10 +511,8 @@ pub fn parse_relay_get(input: &str) -> ParsedRelayConstraints {
                 "multihop state" => {
                     out.multihop = matches!(vl.as_str(), "enabled" | "on" | "true" | "yes");
                 }
-                "multihop entry" => {
-                    if !v.is_empty() {
-                        out.multihop_entry = Some(v.to_string());
-                    }
+                "multihop entry" if !v.is_empty() => {
+                    out.multihop_entry = Some(v.to_string());
                 }
                 _ => {}
             }
@@ -562,10 +560,8 @@ pub fn parse_split_tunnel_get(input: &str) -> MullvadSplitTunnel {
             }
             continue;
         }
-        if reading_apps {
-            if !lower.eq("none") && !lower.eq("(none)") {
-                out.excluded_apps.push(trimmed.to_string());
-            }
+        if reading_apps && !lower.eq("none") && !lower.eq("(none)") {
+            out.excluded_apps.push(trimmed.to_string());
         }
     }
     out
@@ -1021,37 +1017,43 @@ pub fn evaluate_threat_defense(
             "dns_entropy" | "dns_tunnel" | "malwarebazaar_hit" | "c2_beacon"
         );
 
-        if policy.auto_rotate_on_critical && is_critical && is_canary_or_mem_or_mb {
-            if cooldown_elapsed(cooldowns, ThreatTriggerKind::RotateKey, now) {
-                cooldowns.insert(ThreatTriggerKind::RotateKey, now);
-                decisions.push(ThreatDefenseDecision {
-                    kind: ThreatTriggerKind::RotateKey,
-                    detection_id: det.id.clone(),
-                    reason: format!("CRITICAL {cat}: {}", det.title),
-                });
-            }
+        if policy.auto_rotate_on_critical
+            && is_critical
+            && is_canary_or_mem_or_mb
+            && cooldown_elapsed(cooldowns, ThreatTriggerKind::RotateKey, now)
+        {
+            cooldowns.insert(ThreatTriggerKind::RotateKey, now);
+            decisions.push(ThreatDefenseDecision {
+                kind: ThreatTriggerKind::RotateKey,
+                detection_id: det.id.clone(),
+                reason: format!("CRITICAL {cat}: {}", det.title),
+            });
         }
 
-        if policy.auto_lockdown_on_exfil && is_critical && is_exfil {
-            if cooldown_elapsed(cooldowns, ThreatTriggerKind::LockdownExfil, now) {
-                cooldowns.insert(ThreatTriggerKind::LockdownExfil, now);
-                decisions.push(ThreatDefenseDecision {
-                    kind: ThreatTriggerKind::LockdownExfil,
-                    detection_id: det.id.clone(),
-                    reason: format!("CRITICAL exfiltration ({cat}): {}", det.title),
-                });
-            }
+        if policy.auto_lockdown_on_exfil
+            && is_critical
+            && is_exfil
+            && cooldown_elapsed(cooldowns, ThreatTriggerKind::LockdownExfil, now)
+        {
+            cooldowns.insert(ThreatTriggerKind::LockdownExfil, now);
+            decisions.push(ThreatDefenseDecision {
+                kind: ThreatTriggerKind::LockdownExfil,
+                detection_id: det.id.clone(),
+                reason: format!("CRITICAL exfiltration ({cat}): {}", det.title),
+            });
         }
 
-        if policy.auto_malware_dns_shield && is_high_or_crit && is_dns_or_malware {
-            if cooldown_elapsed(cooldowns, ThreatTriggerKind::MalwareDnsShield, now) {
-                cooldowns.insert(ThreatTriggerKind::MalwareDnsShield, now);
-                decisions.push(ThreatDefenseDecision {
-                    kind: ThreatTriggerKind::MalwareDnsShield,
-                    detection_id: det.id.clone(),
-                    reason: format!("{sev} {cat}: {}", det.title),
-                });
-            }
+        if policy.auto_malware_dns_shield
+            && is_high_or_crit
+            && is_dns_or_malware
+            && cooldown_elapsed(cooldowns, ThreatTriggerKind::MalwareDnsShield, now)
+        {
+            cooldowns.insert(ThreatTriggerKind::MalwareDnsShield, now);
+            decisions.push(ThreatDefenseDecision {
+                kind: ThreatTriggerKind::MalwareDnsShield,
+                detection_id: det.id.clone(),
+                reason: format!("{sev} {cat}: {}", det.title),
+            });
         }
     }
 
@@ -1608,6 +1610,19 @@ impl MullvadController {
             .await
     }
 
+    /// Explicitly excludes an executable path from Mullvad tunnel (never called on startup or in tests).
+    pub async fn exclude_app_explicit(&self, exe_path: &str) -> Result<String, String> {
+        if !self.installed {
+            return Err("Mullvad CLI not installed".to_string());
+        }
+        let req = SplitTunnelRequest {
+            action: "add".to_string(),
+            app_path: Some(exe_path.to_string()),
+        };
+        let args = build_split_tunnel_args(&req)?;
+        self.run_cli(args.iter().map(String::as_str)).await
+    }
+
     pub async fn update_threat_defense(
         &self,
         req: &ThreatDefenseUpdateRequest,
@@ -2095,7 +2110,7 @@ Denmark (dk)\n\
         };
 
         // Disarmed -> zero actions
-        let actions = evaluate_threat_defense(&policy, &[det1.clone()], &mut seen, &mut cooldowns, t0);
+        let actions = evaluate_threat_defense(&policy, std::slice::from_ref(&det1), &mut seen, &mut cooldowns, t0);
         assert!(actions.is_empty());
 
         // Arm policy and emit fresh detections

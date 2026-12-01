@@ -646,7 +646,7 @@ impl LiveProcessMonitor {
                             let l_port = tcp.local_port;
                             let owner_pid = pids.first().copied();
                             let key = ("TCP".to_string(), l_ip.clone(), l_port, owner_pid);
-                            if !listening_dedup.contains_key(&key) {
+                            listening_dedup.entry(key).or_insert_with(|| {
                                 let exposure = classify_listen_exposure(tcp.local_addr);
                                 let pname = owner_pid
                                     .and_then(|p| {
@@ -661,20 +661,17 @@ impl LiveProcessMonitor {
                                     .unwrap_or_default();
                                 let (risk_score, risk_note) =
                                     listening_port_risk(l_port, &l_ip, exposure, &pname);
-                                listening_dedup.insert(
-                                    key,
-                                    ListeningPort {
-                                        port: l_port,
-                                        protocol: "TCP".to_string(),
-                                        address: l_ip,
-                                        pid: owner_pid,
-                                        process_name: pname,
-                                        exposure: exposure.to_string(),
-                                        risk_score,
-                                        risk_note,
-                                    },
-                                );
-                            }
+                                ListeningPort {
+                                    port: l_port,
+                                    protocol: "TCP".to_string(),
+                                    address: l_ip,
+                                    pid: owner_pid,
+                                    process_name: pname,
+                                    exposure: exposure.to_string(),
+                                    risk_score,
+                                    risk_note,
+                                }
+                            });
                         }
                     }
                     ProtocolSocketInfo::Udp(_udp) => {
@@ -936,18 +933,7 @@ fn detect_preferred_udp_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
-/// Detect real Windows hostname, OS build, local LAN IPv4, `/24` subnet, Tailscale IP,
-/// and Win32 `TokenElevation` Administrator privilege status.
-pub fn detect_host_info(netpulse_connected: bool, capture_mode: Option<String>) -> HostInfo {
-    let hostname = std::env::var("COMPUTERNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(System::host_name)
-        .unwrap_or_else(|| "LOCALHOST".to_string());
-
-    let os = detect_windows_os_label();
-    let is_admin = is_windows_admin();
-
+fn detect_network_ips() -> (Ipv4Addr, Option<String>) {
     let mut local_ip: Option<Ipv4Addr> = None;
     let mut fallback_lan: Option<Ipv4Addr> = None;
     let mut tailscale_ip: Option<String> = None;
@@ -979,9 +965,7 @@ pub fn detect_host_info(netpulse_connected: bool, capture_mode: Option<String>) 
                 continue;
             }
             if !is_virtual {
-                if v4.octets()[0] == 192 && v4.octets()[1] == 168 {
-                    local_ip = Some(v4);
-                } else if local_ip.is_none() {
+                if (v4.octets()[0] == 192 && v4.octets()[1] == 168) || local_ip.is_none() {
                     local_ip = Some(v4);
                 }
             } else if fallback_lan.is_none() && v4.is_private() {
@@ -994,6 +978,32 @@ pub fn detect_host_info(netpulse_connected: bool, capture_mode: Option<String>) 
         .or(fallback_lan)
         .or_else(detect_preferred_udp_ipv4)
         .unwrap_or(Ipv4Addr::LOCALHOST);
+
+    (chosen_ip, tailscale_ip)
+}
+
+/// Detect the workstation's primary non-loopback local IPv4 address.
+pub fn detect_primary_local_ipv4() -> Option<Ipv4Addr> {
+    let (chosen_ip, _) = detect_network_ips();
+    if chosen_ip.is_loopback() || chosen_ip.is_unspecified() {
+        None
+    } else {
+        Some(chosen_ip)
+    }
+}
+
+/// Detect real Windows hostname, OS build, local LAN IPv4, `/24` subnet, Tailscale IP,
+/// and Win32 `TokenElevation` Administrator privilege status.
+pub fn detect_host_info(netpulse_connected: bool, capture_mode: Option<String>) -> HostInfo {
+    let hostname = std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(System::host_name)
+        .unwrap_or_else(|| "LOCALHOST".to_string());
+
+    let os = detect_windows_os_label();
+    let is_admin = is_windows_admin();
+    let (chosen_ip, tailscale_ip) = detect_network_ips();
 
     let subnet = if chosen_ip.is_loopback() {
         "127.0.0.0/8".to_string()

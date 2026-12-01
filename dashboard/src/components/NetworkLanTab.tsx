@@ -21,7 +21,9 @@ import type {
   FirewallRuleResult,
   LiveNetworkResponse,
   SubjectType,
+  WfpStatusSnapshot,
   WireDpiSnapshot,
+  WireStatusV2,
 } from '../types'
 import {
   copyText,
@@ -41,9 +43,13 @@ interface NetworkLanTabProps {
   loadingWireDpi?: boolean
   focusWireDpiTick?: number
   firewallResult: FirewallRuleResult | null
+  wfpStatus?: WfpStatusSnapshot | null
+  wireStatusV2?: WireStatusV2 | null
   onClearFirewallResult: () => void
   onRefresh: () => Promise<void>
   onRefreshWireDpi?: () => Promise<void>
+  onRefreshWfp?: () => Promise<void>
+  onRefreshWireV2?: () => Promise<void>
   onFirewallBlockIp: (ip: string) => Promise<void>
   onInvestigate: (
     subjectType: SubjectType,
@@ -61,13 +67,18 @@ export function NetworkLanTab({
   loadingWireDpi = false,
   focusWireDpiTick = 0,
   firewallResult,
+  wfpStatus,
+  wireStatusV2,
   onClearFirewallResult,
   onRefresh,
   onRefreshWireDpi,
+  onRefreshWfp,
+  onRefreshWireV2,
   onFirewallBlockIp,
   onInvestigate,
 }: NetworkLanTabProps) {
   const [subTab, setSubTab] = useState<NetworkSubTab>('live')
+  const [showWfpPanel, setShowWfpPanel] = useState(false)
   const [search, setSearch] = useState('')
   const [anomaliesOnly, setAnomaliesOnly] = useState(false)
   const [copiedFw, setCopiedFw] = useState(false)
@@ -225,11 +236,123 @@ export function NetworkLanTab({
           {firewallResult.message && (
             <div className="mt-1.5 text-[10.5px] text-zinc-400">{firewallResult.message}</div>
           )}
+          {(firewallResult.backend || firewallResult.wfp_filter_id != null || firewallResult.latency_ms != null) && (
+            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[9.5px] text-zinc-400">
+              {firewallResult.backend && (
+                <span className="rounded border border-[#24382E] bg-[#141A17] px-1.5 py-0.5 text-[#6FB38E]">
+                  BACKEND: {firewallResult.backend.toUpperCase()}
+                </span>
+              )}
+              {firewallResult.wfp_filter_id != null && (
+                <span className="rounded border border-[#272C35] bg-[#111317] px-1.5 py-0.5 text-zinc-300 tabular-nums">
+                  WFP FILTER ID: #{firewallResult.wfp_filter_id}
+                </span>
+              )}
+              {firewallResult.latency_ms != null && (
+                <span className="rounded border border-[#272C35] bg-[#111317] px-1.5 py-0.5 text-zinc-400 tabular-nums">
+                  ENFORCED IN {firewallResult.latency_ms.toFixed(2)} ms
+                </span>
+              )}
+            </div>
+          )}
           <pre className="mt-2 overflow-x-auto rounded border border-[#22262E] bg-[#090A0C] px-3 py-2 text-[10.5px] text-zinc-200">
             {firewallResult.powershell_cmd}
           </pre>
         </section>
       )}
+
+      {/* v2.0 Wave 1: Native WFP Kernel Filtering & Live Drop Feed */}
+      <section className="obsidian-panel rounded-md overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E222A] bg-[#13161B] px-4 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <ShieldAlert className="h-3.5 w-3.5 text-[#6FB38E]" />
+            <span className="text-[10.5px] font-semibold tracking-[0.11em] text-zinc-200 uppercase">
+              Native WFP Firewall &amp; Drop Stream
+            </span>
+            <span
+              className={`rounded border px-1.5 py-0.2 font-mono text-[9px] font-semibold uppercase ${
+                wfpStatus?.session_active
+                  ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                  : 'border-[#3D311E] bg-[#1C1812] text-[#D4A24C]'
+              }`}
+            >
+              {wfpStatus?.backend || 'netsh_fallback'} ·{' '}
+              {wfpStatus?.session_active ? 'WFP SESSION ACTIVE' : 'ADMIN ELEVATION FOR NATIVE WFP'}
+            </span>
+            <span className="rounded border border-[#272C35] bg-[#0B0D10] px-1.5 py-0.2 font-mono text-[9px] text-zinc-400 tabular-nums">
+              {wfpStatus?.active_filter_count ?? 0} FILTERS · {wfpStatus?.tracebox_drops_observed ?? 0} DROPS ·{' '}
+              {(wfpStatus?.avg_enforcement_ms ?? 0).toFixed(1)}ms AVG
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {onRefreshWfp && (
+              <button
+                type="button"
+                onClick={() => void onRefreshWfp()}
+                className="flex items-center gap-1 rounded border border-[#2B303A] bg-[#181C23] px-2 py-0.5 font-mono text-[9.5px] text-zinc-300 hover:bg-[#222731] cursor-pointer"
+              >
+                <RefreshCw className="h-2.5 w-2.5" />
+                <span>SYNC WFP</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowWfpPanel((v) => !v)}
+              className="rounded border border-[#2B303A] bg-[#181C23] px-2 py-0.5 font-mono text-[9.5px] text-zinc-300 hover:bg-[#222731] cursor-pointer"
+            >
+              {showWfpPanel ? 'HIDE DETAILS' : 'INSPECT FILTERS & DROPS'}
+            </button>
+          </div>
+        </div>
+        {showWfpPanel && (
+          <div className="grid grid-cols-1 gap-3 bg-[#0B0D10] p-3 font-mono text-[10px] lg:grid-cols-2">
+            <div className="rounded border border-[#1E222A] bg-[#111317] p-2.5">
+              <div className="mb-1.5 text-[9.5px] font-semibold text-zinc-400 uppercase">
+                Active WFP Filters ({wfpStatus?.active_filters.length ?? 0})
+              </div>
+              {!wfpStatus || wfpStatus.active_filters.length === 0 ? (
+                <div className="text-zinc-500">No active tracebox WFP filters enforced in current session.</div>
+              ) : (
+                <div className="max-h-40 space-y-1 overflow-auto">
+                  {wfpStatus.active_filters.slice(0, 12).map((flt) => (
+                    <div
+                      key={flt.filter_id}
+                      className="flex items-center justify-between gap-2 rounded border border-[#1D2129] bg-[#0B0C0F] px-2 py-1"
+                    >
+                      <span className="truncate text-zinc-200">
+                        #{flt.filter_id} · {flt.rule_name} ({flt.ip || flt.app_path || flt.layer})
+                      </span>
+                      <span className="text-zinc-500 tabular-nums">{flt.latency_ms.toFixed(1)}ms</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="rounded border border-[#1E222A] bg-[#111317] p-2.5">
+              <div className="mb-1.5 text-[9.5px] font-semibold text-zinc-400 uppercase">
+                Recent Kernel Drop Events ({wfpStatus?.recent_drops.length ?? 0})
+              </div>
+              {!wfpStatus || wfpStatus.recent_drops.length === 0 ? (
+                <div className="text-zinc-500">No WFP drop events observed yet (FWPM_NET_EVENT_TYPE_CLASSIFY_DROP).</div>
+              ) : (
+                <div className="max-h-40 space-y-1 overflow-auto">
+                  {wfpStatus.recent_drops.slice(0, 12).map((d, idx) => (
+                    <div
+                      key={`${d.filter_id}_${idx}`}
+                      className="flex items-center justify-between gap-2 rounded border border-[#442328] bg-[#181214] px-2 py-1 text-zinc-300"
+                    >
+                      <span className="truncate">
+                        {d.direction} {d.remote_ip || '0.0.0.0'}:{d.remote_port} ({d.tracebox_rule_name || `F#${d.filter_id}`})
+                      </span>
+                      <span className="text-zinc-500">{formatTimeShort(d.ts)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* Top Row: Pure SVG Geo/Provider Bar Charts + Real Listening Port Exposure Audit */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
@@ -829,6 +952,68 @@ export function NetworkLanTab({
                   </div>
                 </div>
               </div>
+
+              {/* v2.0 Wave 2 Wire DPI v2 Telemetry Strip */}
+              {wireStatusV2 && (
+                <div className="border-t border-[#1E222A] bg-[#0B0D10] px-4 py-2.5 font-mono text-[10px] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded border border-[#272C35] bg-[#14171D] px-1.5 py-0.5 text-zinc-200">
+                        BACKEND: {wireStatusV2.backend}
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 ${
+                          wireStatusV2.pktmon_active || wireStatusV2.sio_rcvall_active
+                            ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                            : 'border-[#3D311E] bg-[#1C1812] text-[#D4A24C]'
+                        }`}
+                      >
+                        PKTMON: {wireStatusV2.pktmon_active ? 'ON' : 'OFF'} · SIO_RCVALL:{' '}
+                        {wireStatusV2.sio_rcvall_active ? 'ON' : 'OFF'}
+                      </span>
+                      <span className="rounded border border-[#272C35] bg-[#14171D] px-1.5 py-0.5 text-zinc-300 tabular-nums">
+                        QUIC v1/v2: {wireStatusV2.quic_v1_count}/{wireStatusV2.quic_v2_count} (DEC{' '}
+                        {wireStatusV2.quic_initial_decrypted})
+                      </span>
+                      <span className="rounded border border-[#24382E] bg-[#141A17] px-1.5 py-0.5 text-[#6FB38E] tabular-nums">
+                        PQC MLKEM768: {wireStatusV2.pqc_x25519mlkem768_count}/{wireStatusV2.pqc_client_hellos}
+                      </span>
+                      <span className="rounded border border-[#272C35] bg-[#14171D] px-1.5 py-0.5 text-zinc-300 tabular-nums">
+                        JA4-PROC MISMATCH: {wireStatusV2.ja4_mismatch_alerts} · LOTS:{' '}
+                        {wireStatusV2.lots_exfiltration_alerts} · SHADOW-DOH:{' '}
+                        {wireStatusV2.shadow_doh_alerts} · RTT PROXY:{' '}
+                        {wireStatusV2.rtt_proxy_anomalies} (MAX {wireStatusV2.max_rtt_ratio.toFixed(1)}x)
+                      </span>
+                    </div>
+                    {onRefreshWireV2 && (
+                      <button
+                        type="button"
+                        onClick={() => void onRefreshWireV2()}
+                        className="rounded border border-[#2B303A] bg-[#181C23] px-2 py-0.5 text-[9.5px] text-zinc-300 hover:bg-[#222731] cursor-pointer"
+                      >
+                        SYNC WIRE v2
+                      </button>
+                    )}
+                  </div>
+                  {wireStatusV2.alerts.length > 0 && (
+                    <div className="space-y-1">
+                      {wireStatusV2.alerts.slice(0, 5).map((al) => (
+                        <div
+                          key={al.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#442328] bg-[#181214] px-2.5 py-1 text-[10px]"
+                        >
+                          <span className="font-semibold text-[#E06464]">
+                            [{al.category.toUpperCase()}] {al.title}
+                          </span>
+                          <span className="text-zinc-400">
+                            {al.process_name || 'unknown'} → {al.remote_ip}:{al.remote_port} ({al.mitre})
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Captured Wire DPI Flows Table */}

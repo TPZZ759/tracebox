@@ -26,8 +26,11 @@ import type {
   CredentialVaultConfigUpdate,
   CredentialVaultStatus,
   DeceptionStatus,
+  EtwSpineStatus,
+  Profile99Status,
   SecuritySaclEvent,
   SubjectType,
+  SurveillanceStatus,
   SysmonEvent,
   WindowsEventLog,
 } from '../types'
@@ -55,13 +58,20 @@ interface CanaryAndLogsTabProps {
   loadingSacl: boolean
   runningProbe: 'canary' | 'exec' | null
   addingDir: boolean
-  // v1.0: Credential-Vault Guard & Smart Allowlist / Native Toasts
+  // v1.0–v2.0: Credential-Vault Guard, Profile 99, Unified ETW Spine & Anti-Surveillance
   credentialGuard: CredentialVaultStatus | null
   updatingCredentialGuard: boolean
   allowlist: AllowlistConfig | null
   mutatingAllowlist: boolean
   togglingToast: boolean
   testingToast: boolean
+  profile99?: Profile99Status | null
+  armingProfile99?: boolean
+  etwStatus?: EtwSpineStatus | null
+  surveillanceStatus?: SurveillanceStatus | null
+  onRefreshProfile99?: () => Promise<void>
+  onArmProfile99?: () => Promise<void>
+  onRefreshSurveillance?: () => Promise<void>
   onRefreshCredentialGuard: () => Promise<void>
   onUpdateCredentialGuard: (upd: CredentialVaultConfigUpdate) => Promise<void>
   onRefreshAllowlist: () => Promise<void>
@@ -154,7 +164,7 @@ const ALLOWLIST_TABS: Array<{
   placeholder: string
 }> = [
   { kind: 'domain', label: 'Domains', placeholder: 'e.g. *.run.app or api.tailscale.com' },
-  { kind: 'process', label: 'Processes', placeholder: 'e.g. chatgpt classic.exe' },
+  { kind: 'process', label: 'Processes', placeholder: 'e.g. desktop-assistant.exe' },
   { kind: 'signer', label: 'Signers', placeholder: 'e.g. Microsoft Corporation' },
   { kind: 'ip', label: 'IPs', placeholder: 'e.g. 127.0.0.1 or 100.64.0.1' },
 ]
@@ -199,6 +209,13 @@ export function CanaryAndLogsTab({
   mutatingAllowlist,
   togglingToast,
   testingToast,
+  profile99,
+  armingProfile99 = false,
+  etwStatus,
+  surveillanceStatus,
+  onRefreshProfile99,
+  onArmProfile99,
+  onRefreshSurveillance,
   onRefreshCredentialGuard,
   onUpdateCredentialGuard,
   onRefreshAllowlist,
@@ -667,6 +684,175 @@ export function CanaryAndLogsTab({
                   </div>
                 ))
               )}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* v2.0 Section 1B: Profile 99 Honey Browser, Unified ETW Spine & Anti-Surveillance Guard */}
+      <section className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+        {/* Profile 99 Honey Browser Decoy Vault */}
+        <div className="obsidian-panel rounded-md overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-[#1E222A] bg-[#13161B] px-4 py-2.5">
+            <div>
+              <h3 className="text-[11px] font-semibold tracking-[0.12em] text-zinc-200 uppercase">
+                Profile 99 Honey Browser Decoy
+              </h3>
+              <p className="font-mono text-[9.5px] text-zinc-500">
+                SYNTHETIC DECOY CREDS · REAL LOCAL STATE UNTOUCHED
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase ${
+                  profile99?.armed
+                    ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                    : 'border-[#3D311E] bg-[#1C1812] text-[#D4A24C]'
+                }`}
+              >
+                {profile99?.armed ? 'ARMED' : 'UNARMED'}
+              </span>
+              {onRefreshProfile99 && (
+                <button
+                  type="button"
+                  onClick={() => void onRefreshProfile99()}
+                  className="rounded border border-[#2B303A] bg-[#181C23] px-2 py-0.5 font-mono text-[9.5px] text-zinc-300 hover:bg-[#222731] cursor-pointer"
+                >
+                  SYNC
+                </button>
+              )}
+              {onArmProfile99 && (
+                <button
+                  type="button"
+                  disabled={armingProfile99}
+                  onClick={() => void onArmProfile99()}
+                  className="inline-flex items-center gap-1 rounded border border-[#24382E] bg-[#141A17] px-2 py-0.5 font-mono text-[9.5px] font-semibold text-[#6FB38E] hover:bg-[#19231E] disabled:opacity-50 cursor-pointer"
+                >
+                  {armingProfile99 && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+                  <span>{profile99?.armed ? 'RE-ARM' : 'ARM PROFILE 99'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="space-y-2 p-3 font-mono text-[10px] text-zinc-300">
+            <div className="flex items-center justify-between">
+              <span className="text-zinc-500">Browser Target</span>
+              <span>{profile99?.browser || 'Chromium Profile 99'}</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-zinc-500">Local State Guard</span>
+              <span className={profile99?.local_state_untouched !== false ? 'text-[#6FB38E]' : 'text-[#E06464]'}>
+                {profile99?.local_state_untouched !== false ? 'VERIFIED UNTOUCHED' : 'MODIFIED'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-zinc-500">Decoy Files / Trips</span>
+              <span className="tabular-nums">
+                {profile99?.files.length ?? 0} files · {profile99?.alerts_count ?? 0} trips
+              </span>
+            </div>
+            {profile99?.profile_dir && (
+              <div className="truncate rounded border border-[#1E222A] bg-[#0B0D10] px-2 py-1 text-[9.5px] text-zinc-400" title={profile99.profile_dir}>
+                {profile99.profile_dir}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Unified ETW Spine */}
+        <div className="obsidian-panel rounded-md overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-[#1E222A] bg-[#13161B] px-4 py-2.5">
+            <div>
+              <h3 className="text-[11px] font-semibold tracking-[0.12em] text-zinc-200 uppercase">
+                Unified In-Process ETW Spine
+              </h3>
+              <p className="font-mono text-[9.5px] text-zinc-500">
+                12 KERNEL/USER PROVIDERS · {etwStatus?.session_name || 'TraceboxUnifiedEtwSpine'}
+              </p>
+            </div>
+            <span
+              className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase ${
+                etwStatus?.active
+                  ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                  : 'border-[#3D311E] bg-[#1C1812] text-[#D4A24C]'
+              }`}
+            >
+              {etwStatus?.active ? 'ETW ACTIVE' : (etwStatus?.fallback_mode || 'POLLING').toUpperCase()}
+            </span>
+          </div>
+          <div className="space-y-2 p-3 font-mono text-[10px] text-zinc-300">
+            <div className="grid grid-cols-3 gap-2">
+              <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                <div className="text-[9px] text-zinc-500">PROVIDERS</div>
+                <div className="text-[13px] font-semibold text-zinc-100 tabular-nums">
+                  {etwStatus?.providers_active.length ?? 0}/{etwStatus?.providers_configured ?? 12}
+                </div>
+              </div>
+              <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                <div className="text-[9px] text-zinc-500">EVENTS</div>
+                <div className="text-[13px] font-semibold text-[#6FB38E] tabular-nums">
+                  {(etwStatus?.events_total ?? 0).toLocaleString()}
+                </div>
+              </div>
+              <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                <div className="text-[9px] text-zinc-500">DROPPED</div>
+                <div className="text-[13px] font-semibold text-zinc-300 tabular-nums">
+                  {etwStatus?.events_dropped ?? 0}
+                </div>
+              </div>
+            </div>
+            <div className="truncate text-[9.5px] text-zinc-500">
+              Stack Walk: {etwStatus?.stack_walk_enabled ? 'ENABLED' : 'STANDARD'} ·{' '}
+              {etwStatus?.elevation_required ? 'Elevation unlocks kernel providers' : 'Elevated session active'}
+            </div>
+          </div>
+        </div>
+
+        {/* Anti-Surveillance Guard (Wave 2) */}
+        <div className="obsidian-panel rounded-md overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-[#1E222A] bg-[#13161B] px-4 py-2.5">
+            <div>
+              <h3 className="text-[11px] font-semibold tracking-[0.12em] text-zinc-200 uppercase">
+                Anti-Surveillance Guard
+              </h3>
+              <p className="font-mono text-[9.5px] text-zinc-500">
+                CRYPTO-CLIPPER ROLLBACK · CLICKFIX · WIN32K KEYLOGGER · CONSENTSTORE
+              </p>
+            </div>
+            {onRefreshSurveillance && (
+              <button
+                type="button"
+                onClick={() => void onRefreshSurveillance()}
+                className="rounded border border-[#2B303A] bg-[#181C23] px-2 py-0.5 font-mono text-[9.5px] text-zinc-300 hover:bg-[#222731] cursor-pointer"
+              >
+                SYNC
+              </button>
+            )}
+          </div>
+          <div className="space-y-2 p-3 font-mono text-[10px] text-zinc-300">
+            <div className="grid grid-cols-3 gap-2">
+              <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                <div className="text-[9px] text-zinc-500">CLIPPER ROLLBACK</div>
+                <div className="text-[13px] font-semibold text-zinc-100 tabular-nums">
+                  {surveillanceStatus?.clipper_rollbacks ?? 0}
+                </div>
+              </div>
+              <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                <div className="text-[9px] text-zinc-500">CLICKFIX HITS</div>
+                <div className="text-[13px] font-semibold text-zinc-100 tabular-nums">
+                  {surveillanceStatus?.clickfix_detections ?? 0}
+                </div>
+              </div>
+              <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                <div className="text-[9px] text-zinc-500">CAM/MIC LIVE</div>
+                <div className="text-[13px] font-semibold text-[#6FB38E] tabular-nums">
+                  {surveillanceStatus?.consent_active_captures.filter((c) => c.active_now).length ?? 0}
+                </div>
+              </div>
+            </div>
+            <div className="text-[9.5px] text-zinc-500">
+              SLA {surveillanceStatus?.rollback_sla_ms ?? 50}ms · Keylogger Guard:{' '}
+              {surveillanceStatus?.win32k_keylogger_mode || 'polling'} ({surveillanceStatus?.keylogger_alerts ?? 0} alerts)
             </div>
           </div>
         </div>

@@ -16,7 +16,7 @@
          RawPacketActive capture) and Tracebox-GuardDog (SYSTEM 1-minute tamper-verified
          recovery watchdog via scripts\guarddog-check.ps1)
 .PARAMETER TargetUser
-    Optional Windows username (e.g. "V" or "HOST\V") whose user profile holds the credential vaults
+    Optional Windows username (e.g. "Analyst" or "WORKSTATION\Analyst") whose user profile holds the credential vaults
     and interactive desktop session. Auto-detected cleanly if omitted.
 .PARAMETER SkipRelaunch
     Skip launching tracebox.exe at the end of provisioning.

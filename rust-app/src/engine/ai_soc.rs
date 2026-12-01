@@ -21,9 +21,11 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::engine::ml_classifier::{classify_cmdline_stateless, InlineMlEngine};
+use crate::engine::sigmerge::sanitize_r5_text;
 use crate::engine::types::{
-    utc_now_iso, EnterpriseTranslationRow, MitreMapping, OaicAssessment, PolicyCompileResult,
-    RealDossier, RuntimePolicy,
+    utc_now_iso, EnterpriseTranslationRow, LocalLlmBridgeStatus, MitreMapping, OaicAssessment,
+    PolicyCompileResult, RealDossier, RuntimePolicy,
 };
 
 const STATUTORY_WINDOW: &str = "30 days assessment / asap notification (APRA CPS 234: <=72h)";
@@ -146,7 +148,7 @@ fn high_risk_listen_port(port: u16) -> Option<(&'static str, &'static str)> {
 fn enterprise_control_row(key: &str) -> Option<EnterpriseTranslationRow> {
     let (home, ent, vendor, reg) = match key {
         "canary_watchdog" => (
-            "Windows ReadDirectoryChangesW Canary Vault & NTFS SACL 4663 Audit (C:\\Users\\V\\Documents\\Tracebox-Canary)",
+            "Windows ReadDirectoryChangesW Canary Vault & NTFS SACL 4663 Audit (%USERPROFILE%\\Documents\\Tracebox-Canary)",
             "Enterprise Honey-Data & Deception Grid (SharePoint/SQL/AD Honey-Tokens + Automated Tripwire Isolation)",
             "Thinkst Canary / Microsoft Defender Deception / Illusive Networks",
             "ACSC Essential Eight (Detection), APRA CPS 234 (Rapid Detection), Privacy Act 1988 s 26WF Safe Harbour",
@@ -3257,16 +3259,266 @@ fn strip_markdown_fences(raw: &str) -> String {
     trimmed.to_string()
 }
 
+fn is_ai_offline_mode() -> bool {
+    std::env::var("TRACEBOX_AI_MODE")
+        .map(|v| v.trim().eq_ignore_ascii_case("offline"))
+        .unwrap_or(false)
+}
+
+fn has_cloud_api_key() -> bool {
+    ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"]
+        .iter()
+        .any(|k| {
+            std::env::var(k)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        })
+}
+
+pub fn default_llm_bridge_status() -> LocalLlmBridgeStatus {
+    let offline = is_ai_offline_mode();
+    let cloud = !offline && has_cloud_api_key();
+    LocalLlmBridgeStatus {
+        mode: if offline {
+            "offline_fallback".to_string()
+        } else if cloud {
+            "cloud_api_ready".to_string()
+        } else {
+            "on_demand_local_probe".to_string()
+        },
+        probing_on_demand: true,
+        idle_ram_mb: 0.0,
+        discovered: false,
+        discovered_provider: None,
+        endpoint: None,
+        active_model: None,
+        available_models: Vec::new(),
+        cloud_configured: cloud,
+        offline_fallback: true,
+        endpoints_probed: vec![
+            "http://127.0.0.1:11434".to_string(),
+            "http://127.0.0.1:1234".to_string(),
+            "http://127.0.0.1:8080".to_string(),
+        ],
+        last_probe_ts: None,
+    }
+}
+
+pub async fn discover_local_llm(http: &reqwest::Client) -> LocalLlmBridgeStatus {
+    discover_local_llm_with_endpoints(
+        http,
+        &[
+            ("ollama", "http://127.0.0.1:11434"),
+            ("lm_studio", "http://127.0.0.1:1234"),
+            ("llama_server", "http://127.0.0.1:8080"),
+        ],
+    )
+    .await
+}
+
+pub async fn discover_local_llm_with_endpoints(
+    http: &reqwest::Client,
+    endpoints: &[(&str, &str)],
+) -> LocalLlmBridgeStatus {
+    let probed_list: Vec<String> = endpoints.iter().map(|(_, u)| (*u).to_string()).collect();
+    if is_ai_offline_mode() {
+        let mut st = default_llm_bridge_status();
+        st.endpoints_probed = probed_list;
+        st.last_probe_ts = Some(utc_now_iso());
+        return st;
+    }
+
+    let timeout = Duration::from_millis(450);
+    for &(provider, base_url) in endpoints {
+        let base = base_url.trim_end_matches('/');
+        let probe_url = if provider == "ollama" {
+            format!("{base}/api/tags")
+        } else {
+            format!("{base}/v1/models")
+        };
+
+        let Ok(resp) = http.get(&probe_url).timeout(timeout).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.json::<Value>().await else {
+            continue;
+        };
+
+        if let Some(models) = parse_local_llm_models(provider, &body) {
+            return LocalLlmBridgeStatus {
+                mode: format!("local_llm_{provider}"),
+                probing_on_demand: true,
+                idle_ram_mb: 0.0,
+                discovered: true,
+                discovered_provider: Some(provider.to_string()),
+                endpoint: Some(base.to_string()),
+                active_model: models.first().cloned(),
+                available_models: models,
+                cloud_configured: has_cloud_api_key(),
+                offline_fallback: true,
+                endpoints_probed: probed_list,
+                last_probe_ts: Some(utc_now_iso()),
+            };
+        }
+    }
+
+    let mut st = default_llm_bridge_status();
+    st.endpoints_probed = probed_list;
+    st.last_probe_ts = Some(utc_now_iso());
+    st
+}
+
+fn parse_local_llm_models(provider: &str, body: &Value) -> Option<Vec<String>> {
+    if provider == "ollama" {
+        body.get("models").and_then(Value::as_array).map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("name").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+    } else {
+        body.get("data").and_then(Value::as_array).map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+    }
+}
+
 async fn call_optional_llm_json(
     http: &reqwest::Client,
     system_prompt: &str,
     user_prompt: &str,
 ) -> Option<(String, Value)> {
-    if std::env::var("TRACEBOX_AI_MODE")
-        .map(|v| v.trim().eq_ignore_ascii_case("offline"))
-        .unwrap_or(false)
-    {
+    if is_ai_offline_mode() {
         return None;
+    }
+
+    // 1. Auto-discovered local OpenAI/Ollama HTTP bridge (0 MB idle RAM)
+    let local = discover_local_llm(http).await;
+    if local.discovered {
+        if let (Some(prov), Some(ep), Some(model)) =
+            (&local.discovered_provider, &local.endpoint, &local.active_model)
+        {
+            if prov == "ollama" {
+                let payload = json!({
+                    "model": model,
+                    "stream": false,
+                    "format": "json",
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt}
+                    ]
+                });
+                if let Ok(resp) = http
+                    .post(format!("{ep}/api/chat"))
+                    .timeout(Duration::from_secs(LLM_TIMEOUT_SECS))
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.json::<Value>().await {
+                            let text = body
+                                .get("message")
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let cleaned = strip_markdown_fences(text);
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&cleaned) {
+                                if parsed.is_object() {
+                                    return Some((format!("llm_local_{prov}"), parsed));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let payload = json!({
+                    "model": model,
+                    "temperature": 0.1,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt}
+                    ]
+                });
+                if let Ok(resp) = http
+                    .post(format!("{ep}/v1/chat/completions"))
+                    .timeout(Duration::from_secs(LLM_TIMEOUT_SECS))
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.json::<Value>().await {
+                            let text = body
+                                .get("choices")
+                                .and_then(Value::as_array)
+                                .and_then(|c| c.first())
+                                .and_then(|c| c.get("message"))
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let cleaned = strip_markdown_fences(text);
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&cleaned) {
+                                if parsed.is_object() {
+                                    return Some((format!("llm_local_{prov}"), parsed));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Optional OPENAI_API_KEY
+    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
+        let key = key.trim();
+        if !key.is_empty() {
+            let model = std::env::var("TRACEBOX_OPENAI_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "gpt-4o-mini".to_string());
+            let payload = json!({
+                "model": model,
+                "temperature": 0.1,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ]
+            });
+            if let Ok(resp) = http
+                .post("https://api.openai.com/v1/chat/completions")
+                .timeout(Duration::from_secs(LLM_TIMEOUT_SECS))
+                .bearer_auth(key)
+                .json(&payload)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<Value>().await {
+                        let text = body
+                            .get("choices")
+                            .and_then(Value::as_array)
+                            .and_then(|c| c.first())
+                            .and_then(|c| c.get("message"))
+                            .and_then(|m| m.get("content"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let cleaned = strip_markdown_fences(text);
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&cleaned) {
+                            if parsed.is_object() {
+                                return Some(("llm_openai".to_string(), parsed));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
@@ -3502,6 +3754,16 @@ pub async fn generate_forensic_dossier(
     subject_id: &str,
     context: &Value,
 ) -> RealDossier {
+    generate_forensic_dossier_with_ml(http, subject_type, subject_id, context, None).await
+}
+
+pub async fn generate_forensic_dossier_with_ml(
+    http: &reqwest::Client,
+    subject_type: &str,
+    subject_id: &str,
+    context: &Value,
+    ml_engine: Option<&InlineMlEngine>,
+) -> RealDossier {
     let t0 = Instant::now();
     let norm_type = normalize_subject_type(subject_type);
     let clean_id = if subject_id.trim().is_empty() {
@@ -3511,13 +3773,43 @@ pub async fn generate_forensic_dossier(
     };
     let flat_ctx = flatten_context(norm_type, &clean_id, context);
 
-    let core = match norm_type {
+    let mut core = match norm_type {
         "process" => investigate_process(&clean_id, &flat_ctx),
         "ip" => investigate_ip(&clean_id, &flat_ctx),
         "lan_device" => investigate_lan_device(&clean_id, &flat_ctx),
         "eventlog" => investigate_eventlog(&clean_id, &flat_ctx),
         _ => investigate_detection(&clean_id, &flat_ctx),
     };
+
+    // F16 Inline Cmdline Deobfuscator + INT8 Classifier check (bounded <= 64 KB)
+    let raw_cmd = flat_ctx
+        .get("cmdline")
+        .or_else(|| flat_ctx.get("command_line"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !raw_cmd.is_empty() {
+        let ml_res = if let Some(eng) = ml_engine {
+            eng.classify_cmdline(raw_cmd, None, Some(&clean_id))
+        } else {
+            classify_cmdline_stateless(raw_cmd)
+        };
+        if ml_res.malicious || !ml_res.deobfuscation.obfuscation_layers.is_empty() {
+            let layers = if ml_res.deobfuscation.obfuscation_layers.is_empty() {
+                "none".to_string()
+            } else {
+                ml_res.deobfuscation.obfuscation_layers.join(", ")
+            };
+            core.technical_findings.push(format!(
+                "Inline INT8 Cmdline Classifier: score={:.2} (malicious={}, layers=[{}], clamped_bytes={}, latency={:.2}ms)",
+                ml_res.score,
+                ml_res.malicious,
+                layers,
+                ml_res.deobfuscation.clamped_bytes,
+                ml_res.latency_ms
+            ));
+        }
+    }
 
     let baseline = RealDossier {
         mode: "deterministic_forensic_engine".to_string(),
@@ -3561,6 +3853,45 @@ pub async fn generate_forensic_dossier(
     } else {
         baseline
     };
+
+    result.subject_type = sanitize_r5_text(&result.subject_type);
+    result.subject_id = sanitize_r5_text(&result.subject_id);
+    result.executive_summary = sanitize_r5_text(&result.executive_summary);
+    result.technical_findings = result
+        .technical_findings
+        .into_iter()
+        .map(|s| sanitize_r5_text(&s))
+        .collect();
+    result.recommended_actions = result
+        .recommended_actions
+        .into_iter()
+        .map(|s| sanitize_r5_text(&s))
+        .collect();
+    result.oaic_ndb_assessment.rationale = sanitize_r5_text(&result.oaic_ndb_assessment.rationale);
+    result.oaic_ndb_assessment.statutory_window =
+        sanitize_r5_text(&result.oaic_ndb_assessment.statutory_window);
+    result.oaic_ndb_assessment.recommended_regulators = result
+        .oaic_ndb_assessment
+        .recommended_regulators
+        .into_iter()
+        .map(|s| sanitize_r5_text(&s))
+        .collect();
+    for m in &mut result.mitre_attack_mapping {
+        m.id = sanitize_r5_text(&m.id);
+        m.name = sanitize_r5_text(&m.name);
+        m.tactic = sanitize_r5_text(&m.tactic);
+        m.evidence = sanitize_r5_text(&m.evidence);
+    }
+    result.windows_firewall_ps1 = sanitize_r5_text(&result.windows_firewall_ps1);
+    result.sysmon_xml_snippet = sanitize_r5_text(&result.sysmon_xml_snippet);
+    result.generated_tetragon_yaml = sanitize_r5_text(&result.generated_tetragon_yaml);
+    result.generated_sigma_yaml = sanitize_r5_text(&result.generated_sigma_yaml);
+    for row in &mut result.enterprise_translation {
+        row.home_control = sanitize_r5_text(&row.home_control);
+        row.enterprise_equivalent = sanitize_r5_text(&row.enterprise_equivalent);
+        row.vendor_or_standard = sanitize_r5_text(&row.vendor_or_standard);
+        row.regulatory_alignment = sanitize_r5_text(&row.regulatory_alignment);
+    }
 
     result.generation_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
     result
@@ -4404,7 +4735,10 @@ fn compile_policy_sigma_yaml(
 
     let (logsource, selection) = if m.max_dns_entropy.is_some() && m.process_names.is_empty() && m.remote_ips.is_empty() {
         let mut sel = Map::new();
-        sel.insert("tracebox.dns_entropy|gte".to_string(), json!(m.max_dns_entropy.unwrap()));
+        sel.insert(
+            "tracebox.dns_entropy|gte".to_string(),
+            json!(m.max_dns_entropy.unwrap_or_default()),
+        );
         if !m.exposed_ports.is_empty() {
             sel.insert("tracebox.exposed_ports".to_string(), json!(m.exposed_ports));
         }
@@ -4870,5 +5204,136 @@ mod tests {
         let r4 = compile_natural_policy("Suspend python if it opens an external outbound socket");
         assert_eq!(r4.policy.action, "SUSPEND_PID");
         assert_eq!(r4.policy.match_spec["script_external_socket"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn discover_local_llm_probes_mock_ollama_and_handles_offline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ollama");
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"models":[{"name":"qwen2.5-coder:7b"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let ep = format!("http://{addr}");
+        let st = discover_local_llm_with_endpoints(&client, &[("ollama", ep.as_str())]).await;
+        if !is_ai_offline_mode() {
+            assert!(st.discovered);
+            assert_eq!(st.discovered_provider.as_deref(), Some("ollama"));
+            assert_eq!(st.active_model.as_deref(), Some("qwen2.5-coder:7b"));
+        }
+        assert_eq!(st.idle_ram_mb, 0.0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn discover_local_llm_rejects_empty_json_object_false_positive() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(parse_local_llm_models("ollama", &json!({})).is_none());
+        assert!(parse_local_llm_models("lm_studio", &json!({})).is_none());
+        assert!(parse_local_llm_models("ollama", &json!({"status": "ok"})).is_none());
+        assert!(parse_local_llm_models("ollama", &json!({"models": []})).is_some());
+        assert!(parse_local_llm_models("lm_studio", &json!({"data": []})).is_some());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock non-llm service");
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "{}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let ep = format!("http://{addr}");
+        let st = discover_local_llm_with_endpoints(
+            &client,
+            &[("ollama", ep.as_str()), ("lm_studio", ep.as_str())],
+        )
+        .await;
+        assert!(!st.discovered, "empty JSON {{}} must not be marked discovered");
+        assert!(st.active_model.is_none());
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn generate_forensic_dossier_with_ml_redacts_local_ipv4_across_subjects_and_context() {
+        let http = offline_http();
+        let Some(local_ip) = crate::engine::process::detect_primary_local_ipv4() else {
+            return;
+        };
+        let ip_s = local_ip.to_string();
+        if local_ip.is_loopback() || local_ip.is_unspecified() || ip_s == "10.0.0.10" {
+            return;
+        }
+
+        let cases = vec![
+            ("ip", ip_s.as_str(), json!({})),
+            (
+                "lan_device",
+                ip_s.as_str(),
+                json!({ "mac": "AA:BB:CC:DD:EE:FF", "vendor": "Unknown" }),
+            ),
+            (
+                "process",
+                "4242",
+                json!({
+                    "pid": 4242,
+                    "name": "powershell.exe",
+                    "exe": r"C:\Users\Alice\tools\powershell.exe",
+                    "remote_ips": [ip_s],
+                    "external_socket_count": 1
+                }),
+            ),
+            (
+                "eventlog",
+                "4663",
+                json!({
+                    "event_id": 4663,
+                    "source": "Security",
+                    "message": format!("Access from {ip_s} to C:\\Users\\Alice\\secret.txt")
+                }),
+            ),
+        ];
+
+        for (stype, sid, ctx) in cases {
+            let dossier =
+                generate_forensic_dossier_with_ml(&http, stype, sid, &ctx, None).await;
+            let serialized = serde_json::to_string(&dossier).expect("serialize dossier");
+            assert!(
+                !serialized.contains(&ip_s),
+                "dossier for subject_type={stype} leaked local IP {ip_s}: {serialized}"
+            );
+            assert!(
+                !serialized.contains("Alice"),
+                "dossier for subject_type={stype} leaked user path: {serialized}"
+            );
+        }
     }
 }

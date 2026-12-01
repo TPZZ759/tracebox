@@ -1,6 +1,6 @@
 use crate::engine::types::{
     utc_now_iso, AlertTestResult, AlertingConfig, AlertingConfigUpdate, AuditEntry,
-    AuditVerifyResult, BinaryIntelRecord, LiveDetection, RuntimePolicy,
+    AuditVerifyResult, BinaryIntelRecord, LiveDetection, RuntimePolicy, TelemetryArchiveEvent,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,26 @@ impl LiveStore {
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS telemetry_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                ts_epoch INTEGER NOT NULL,
+                source_type TEXT NOT NULL,
+                process_name TEXT NOT NULL DEFAULT '',
+                image TEXT NOT NULL DEFAULT '',
+                parent_image TEXT NOT NULL DEFAULT '',
+                command_line TEXT NOT NULL DEFAULT '',
+                target_filename TEXT NOT NULL DEFAULT '',
+                query_name TEXT NOT NULL DEFAULT '',
+                destination_ip TEXT NOT NULL DEFAULT '',
+                destination_port INTEGER,
+                event_id INTEGER,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                dedupe_hash TEXT UNIQUE
+            );
+            CREATE INDEX IF NOT EXISTS idx_telemetry_ts_epoch ON telemetry_events(ts_epoch DESC);
+            CREATE INDEX IF NOT EXISTS idx_telemetry_source ON telemetry_events(source_type, ts_epoch DESC);
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
@@ -1005,6 +1025,162 @@ impl LiveStore {
         .map(|n| n.max(0) as usize)
         .unwrap_or(0)
     }
+
+    /// Archive normalized telemetry events in a single SQLite transaction, pruning beyond `retention_hours` (24..=168) and capping at 25,000 rows.
+    pub fn archive_telemetry_events(
+        &self,
+        events: &[TelemetryArchiveEvent],
+        retention_hours: u64,
+    ) -> usize {
+        if events.is_empty() {
+            return 0;
+        }
+        let mut conn = match self.conn.lock() {
+            Ok(c) => c,
+            Err(_) => return 0,
+        };
+        let now_epoch = chrono::Utc::now().timestamp().max(0);
+        let retain_secs = (retention_hours.clamp(24, 168) as i64) * 3600;
+        let cutoff = now_epoch.saturating_sub(retain_secs);
+
+        let Ok(tx) = conn.transaction() else {
+            return 0;
+        };
+
+        let mut inserted = 0usize;
+        {
+            let Ok(mut stmt) = tx.prepare(
+                "INSERT OR IGNORE INTO telemetry_events (
+                    ts, ts_epoch, source_type, process_name, image, parent_image,
+                    command_line, target_filename, query_name, destination_ip,
+                    destination_port, event_id, payload_json, dedupe_hash
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            ) else {
+                return 0;
+            };
+            for ev in events {
+                let ts_ep = if ev.ts_epoch > 0 { ev.ts_epoch } else { now_epoch };
+                let ts_str = if ev.ts.is_empty() {
+                    utc_now_iso()
+                } else {
+                    ev.ts.clone()
+                };
+                let dedupe = if ev.dedupe_hash.is_empty() {
+                    let mut h = Sha256::new();
+                    h.update(
+                        format!(
+                            "{}|{}|{}|{}|{}|{}",
+                            ev.source_type,
+                            ev.process_name,
+                            ev.image,
+                            ev.command_line,
+                            ev.target_filename,
+                            ev.query_name
+                        )
+                        .as_bytes(),
+                    );
+                    hex::encode(h.finalize())
+                } else {
+                    ev.dedupe_hash.clone()
+                };
+                if let Ok(rows) = stmt.execute(params![
+                    ts_str,
+                    ts_ep,
+                    ev.source_type,
+                    ev.process_name,
+                    ev.image,
+                    ev.parent_image,
+                    ev.command_line,
+                    ev.target_filename,
+                    ev.query_name,
+                    ev.destination_ip,
+                    ev.destination_port.map(i64::from),
+                    ev.event_id.map(i64::from),
+                    if ev.payload_json.is_empty() { "{}" } else { ev.payload_json.as_str() },
+                    dedupe,
+                ]) {
+                    inserted += rows;
+                }
+            }
+        }
+
+        let _ = tx.execute(
+            "DELETE FROM telemetry_events WHERE ts_epoch < ?1",
+            params![cutoff],
+        );
+        let _ = tx.execute(
+            "DELETE FROM telemetry_events WHERE id NOT IN (
+                SELECT id FROM telemetry_events ORDER BY ts_epoch DESC, id DESC LIMIT 25000
+            )",
+            [],
+        );
+
+        if tx.commit().is_ok() {
+            inserted
+        } else {
+            0
+        }
+    }
+
+    pub fn query_telemetry_events(
+        &self,
+        window_hours: u64,
+        limit: usize,
+    ) -> Vec<TelemetryArchiveEvent> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let now_epoch = chrono::Utc::now().timestamp().max(0);
+        let cutoff = now_epoch.saturating_sub((window_hours.clamp(1, 168) as i64) * 3600);
+        let safe_lim = limit.clamp(1, 10_000) as i64;
+        let mut out = Vec::new();
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, ts, ts_epoch, source_type, process_name, image, parent_image,
+                    command_line, target_filename, query_name, destination_ip,
+                    destination_port, event_id, payload_json, dedupe_hash
+             FROM telemetry_events
+             WHERE ts_epoch >= ?1
+             ORDER BY ts_epoch DESC, id DESC
+             LIMIT ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![cutoff, safe_lim], |row| {
+                let dport: Option<i64> = row.get(11)?;
+                let eid: Option<i64> = row.get(12)?;
+                Ok(TelemetryArchiveEvent {
+                    id: row.get(0)?,
+                    ts: row.get(1)?,
+                    ts_epoch: row.get(2)?,
+                    source_type: row.get(3)?,
+                    process_name: row.get(4)?,
+                    image: row.get(5)?,
+                    parent_image: row.get(6)?,
+                    command_line: row.get(7)?,
+                    target_filename: row.get(8)?,
+                    query_name: row.get(9)?,
+                    destination_ip: row.get(10)?,
+                    destination_port: dport.and_then(|v| u16::try_from(v).ok()),
+                    event_id: eid.and_then(|v| u32::try_from(v).ok()),
+                    payload_json: row.get(13)?,
+                    dedupe_hash: row.get(14)?,
+                })
+            }) {
+                for row in rows.flatten() {
+                    out.push(row);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn count_telemetry_events(&self) -> usize {
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        conn.query_row("SELECT COUNT(*) FROM telemetry_events", [], |r| r.get::<_, i64>(0))
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(0)
+    }
 }
 
 fn row_to_detection(row: &rusqlite::Row<'_>) -> rusqlite::Result<LiveDetection> {
@@ -1151,7 +1327,7 @@ fn default_runtime_policies(now: &str) -> Vec<(i64, RuntimePolicy)> {
                     "auto_kill_cmdline": ["tracebox_live_exfil_probe"]
                 }),
                 created_from_prompt: Some("Built-in live Canary Vault zero-tolerance tripwire".into()),
-                windows_firewall_ps1: Some("# Audit & protect Tracebox-Canary via Windows Defender Controlled Folder Access\nAdd-MpPreference -ControlledFolderAccessProtectedFolders \"C:\\Users\\V\\Documents\\Tracebox-Canary\"".into()),
+                windows_firewall_ps1: Some("# Audit & protect Tracebox-Canary via Windows Defender Controlled Folder Access\nAdd-MpPreference -ControlledFolderAccessProtectedFolders \"$env:USERPROFILE\\Documents\\Tracebox-Canary\"".into()),
                 tetragon_yaml: Some("apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nmetadata:\n  name: tracebox-canary-vault-zero-tolerance\nspec:\n  kprobes:\n  - call: security_file_open\n    syscall: false\n    selectors:\n    - matchArgs:\n      - index: 0\n        operator: Substring\n        values:\n        - Tracebox-Canary\n      matchActions:\n      - action: Sigkill\n".into()),
                 sigma_yaml: Some("title: tracebox Canary Vault Decoy File Access\nstatus: production\nlevel: critical\nlogsource:\n  product: windows\n  category: file_event\ndetection:\n  selection:\n    TargetFilename|contains: 'Tracebox-Canary'\n  condition: selection\n".into()),
                 created_at: now.to_string(),
@@ -2356,5 +2532,56 @@ mod tests {
         assert!(dispatcher.check_and_record_dedupe("HIGH", "Canary", "Touched csv"));
 
         let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn telemetry_archive_inserts_dedupes_and_prunes_retention() {
+        let db_path = temp_path("telemetry_archive", "db");
+        let store = LiveStore::open(&db_path).expect("open store");
+        let now_ep = chrono::Utc::now().timestamp();
+        let events = vec![
+            TelemetryArchiveEvent {
+                ts: utc_now_iso(),
+                ts_epoch: now_ep - 30,
+                source_type: "process".to_string(),
+                process_name: "svchost.exe".to_string(),
+                image: r"C:\Windows\System32\svchost.exe".to_string(),
+                command_line: "svchost.exe -k netsvcs".to_string(),
+                dedupe_hash: "h_fresh_1".to_string(),
+                ..Default::default()
+            },
+            // Duplicate dedupe_hash should be ignored
+            TelemetryArchiveEvent {
+                ts: utc_now_iso(),
+                ts_epoch: now_ep - 20,
+                source_type: "process".to_string(),
+                process_name: "svchost.exe".to_string(),
+                image: r"C:\Windows\System32\svchost.exe".to_string(),
+                command_line: "svchost.exe -k netsvcs".to_string(),
+                dedupe_hash: "h_fresh_1".to_string(),
+                ..Default::default()
+            },
+            // Expired (> 48h old with 24h retention) should be pruned
+            TelemetryArchiveEvent {
+                ts: "2020-01-01T00:00:00Z".to_string(),
+                ts_epoch: now_ep - (48 * 3600),
+                source_type: "process".to_string(),
+                process_name: "old.exe".to_string(),
+                image: r"C:\Windows\System32\old.exe".to_string(),
+                dedupe_hash: "h_expired_1".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let inserted = store.archive_telemetry_events(&events, 24);
+        assert_eq!(inserted, 2);
+        assert_eq!(store.count_telemetry_events(), 1);
+        let queried = store.query_telemetry_events(24, 100);
+        assert_eq!(queried.len(), 1);
+        assert_eq!(queried[0].process_name, "svchost.exe");
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     }
 }

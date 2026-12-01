@@ -1271,7 +1271,7 @@ fn score_windows_event_log(
             }
         }
         "Defender" => match event_id {
-            1116 | 1117 | 1118 | 1119 => {
+            1116..=1119 => {
                 risk = 92.0;
                 mitre = Some("T1204 / Malware Threat Detected (Windows Defender)".to_string());
             }
@@ -1529,17 +1529,14 @@ fn read_json_file_safe(path: &Path) -> Option<Value> {
         return None;
     }
     for attempt in 0..2 {
-        match std::fs::read_to_string(path) {
-            Ok(raw) => {
-                let cleaned = raw.trim_start_matches('\u{feff}').trim();
-                if cleaned.is_empty() {
-                    return None;
-                }
-                if let Ok(val) = serde_json::from_str::<Value>(cleaned) {
-                    return Some(val);
-                }
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let cleaned = raw.trim_start_matches('\u{feff}').trim();
+            if cleaned.is_empty() {
+                return None;
             }
-            Err(_) => {}
+            if let Ok(val) = serde_json::from_str::<Value>(cleaned) {
+                return Some(val);
+            }
         }
         if attempt == 0 {
             std::thread::sleep(Duration::from_millis(25));

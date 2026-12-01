@@ -1,0 +1,155 @@
+[
+  {
+    "ja4_prefix": "t13d1516h2",
+    "ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1",
+    "family": "chromium",
+    "expected_signers": ["Google LLC", "Microsoft Corporation", "Brave Software, Inc.", "Opera Norway AS"],
+    "expected_procs": ["chrome.exe", "msedge.exe", "msedgewebview2.exe", "brave.exe", "opera.exe", "electron.exe"],
+    "suspicious_for_system": false,
+    "description": "Chromium / Blink TLS 1.3 ALPN h2 ClientHello"
+  },
+  {
+    "ja4_prefix": "t13d1516h2",
+    "ja4": "t13d1516h2_8daaf6152771_02713d6af862",
+    "family": "chromium",
+    "expected_signers": ["Google LLC", "Microsoft Corporation", "Brave Software, Inc."],
+    "expected_procs": ["chrome.exe", "msedge.exe", "msedgewebview2.exe", "brave.exe"],
+    "suspicious_for_system": false,
+    "description": "Chromium TLS 1.3 PQC X25519MLKEM768 ClientHello"
+  },
+  {
+    "ja4_prefix": "q13d0312h3",
+    "ja4": "q13d0312h3_55b375c5d22e_06cda9e17597",
+    "family": "chromium_quic",
+    "expected_signers": ["Google LLC", "Microsoft Corporation", "Brave Software, Inc."],
+    "expected_procs": ["chrome.exe", "msedge.exe", "brave.exe"],
+    "suspicious_for_system": false,
+    "description": "Chromium HTTP/3 QUIC Initial ClientHello"
+  },
+  {
+    "ja4_prefix": "t13d1715h2",
+    "ja4": "t13d1715h2_5b57614c22b0_5c2c66f702b0",
+    "family": "firefox",
+    "expected_signers": ["Mozilla Corporation"],
+    "expected_procs": ["firefox.exe", "thunderbird.exe"],
+    "suspicious_for_system": false,
+    "description": "Mozilla Firefox NSS TLS 1.3 ClientHello"
+  },
+  {
+    "ja4_prefix": "q13d0311h3",
+    "ja4": "q13d0311h3_55b375c5d22e_a8f72c9f1d02",
+    "family": "firefox_quic",
+    "expected_signers": ["Mozilla Corporation"],
+    "expected_procs": ["firefox.exe"],
+    "suspicious_for_system": false,
+    "description": "Mozilla Firefox HTTP/3 QUIC ClientHello"
+  },
+  {
+    "ja4_prefix": "t13d190900",
+    "ja4": "t13d190900_9dc949149365_97f8aa674fd9",
+    "family": "schannel",
+    "expected_signers": ["Microsoft Corporation", "Microsoft Windows"],
+    "expected_procs": ["svchost.exe", "powershell.exe", "pwsh.exe", "msedge.exe", "curl.exe", "winget.exe", "backgroundtaskhost.exe"],
+    "suspicious_for_system": false,
+    "description": "Windows Schannel / WinHTTP TLS 1.3 ClientHello"
+  },
+  {
+    "ja4_prefix": "t12d190900",
+    "ja4": "t12d190900_9dc949149365_97f8aa674fd9",
+    "family": "schannel",
+    "expected_signers": ["Microsoft Corporation", "Microsoft Windows"],
+    "expected_procs": ["svchost.exe", "powershell.exe", "mmc.exe", "msiexec.exe"],
+    "suspicious_for_system": false,
+    "description": "Windows Schannel / WinINet TLS 1.2 ClientHello"
+  },
+  {
+    "ja4_prefix": "t13d1312h2",
+    "ja4": "t13d1312h2_f57a46bbacb6_e7c285222651",
+    "family": "go_tls",
+    "expected_signers": [],
+    "expected_procs": ["cloudflared.exe", "tailscaled.exe", "caddy.exe", "gh.exe", "rclone.exe"],
+    "suspicious_for_system": true,
+    "description": "Go net/http crypto/tls ClientHello (common in Sliver/Mythic/custom agents)"
+  },
+  {
+    "ja4_prefix": "t13d1411h2",
+    "ja4": "t13d1411h2_a09f3c656075_14788d8d241b",
+    "family": "go_tls",
+    "expected_signers": [],
+    "expected_procs": [],
+    "suspicious_for_system": true,
+    "description": "Go crypto/tls default profile"
+  },
+  {
+    "ja4_prefix": "t13d3112h2",
+    "ja4": "t13d3112h2_e8f1e7e78f70_641b027b1a4f",
+    "family": "python_tls",
+    "expected_signers": ["Python Software Foundation"],
+    "expected_procs": ["python.exe", "pythonw.exe", "py.exe"],
+    "suspicious_for_system": true,
+    "description": "Python OpenSSL / urllib3 / requests TLS 1.3 ClientHello"
+  },
+  {
+    "ja4_prefix": "t13d201100",
+    "ja4": "t13d201100_2b729b4bf6f3_9e7b989ebec8",
+    "family": "openssl_curl",
+    "expected_signers": [],
+    "expected_procs": ["curl.exe", "git.exe", "git-remote-https.exe", "openssl.exe"],
+    "suspicious_for_system": true,
+    "description": "OpenSSL / libcurl TLS 1.3 ClientHello"
+  },
+  {
+    "ja4_prefix": "t13d1008h2",
+    "ja4": "t13d1008h2_002f0035000a_5b57614c22b0",
+    "family": "rustls",
+    "expected_signers": [],
+    "expected_procs": ["tracebox.exe", "cargo.exe", "rustup.exe"],
+    "suspicious_for_system": false,
+    "description": "Pure-Rust rustls TLS 1.3 ClientHello"
+  },
+  {
+    "ja4_prefix": "t12d190800",
+    "ja4": "t12d190800_9e10692f1b7f_b2f35b9e7a1c",
+    "family": "c2_offensive",
+    "expected_signers": [],
+    "expected_procs": [],
+    "suspicious_for_system": true,
+    "description": "Cobalt Strike / WinINet Legacy TLS 1.2 Profile"
+  },
+  {
+    "ja4_prefix": "t13d190900",
+    "ja4": "t13d190900_002f0035000a_e5627efa2ab1",
+    "family": "c2_offensive",
+    "expected_signers": [],
+    "expected_procs": [],
+    "suspicious_for_system": true,
+    "description": "Sliver C2 Go TLS Impersonation Profile"
+  },
+  {
+    "ja4_prefix": "t12d141100",
+    "ja4": "t12d141100_d83cc789557e_16bb94417f7c",
+    "family": "c2_offensive",
+    "expected_signers": [],
+    "expected_procs": [],
+    "suspicious_for_system": true,
+    "description": "Metasploit Meterpreter Reverse HTTPS Profile"
+  },
+  {
+    "ja4_prefix": "t13i1516h2",
+    "ja4": "t13i1516h2_8daaf6152771_e5627efa2ab1",
+    "family": "c2_offensive",
+    "expected_signers": [],
+    "expected_procs": [],
+    "suspicious_for_system": true,
+    "description": "Direct-IP TLS ClientHello without SNI (Chromium spoof)"
+  },
+  {
+    "ja4_prefix": "t13i1312h2",
+    "ja4": "t13i1312h2_f57a46bbacb6_e7c285222651",
+    "family": "c2_offensive",
+    "expected_signers": [],
+    "expected_procs": [],
+    "suspicious_for_system": true,
+    "description": "Direct-IP Go TLS ClientHello without SNI"
+  }
+]

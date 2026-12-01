@@ -17,9 +17,15 @@ import {
   Zap,
 } from 'lucide-react'
 import type {
+  AiStatusResponse,
   AlertingConfig,
   AlertingConfigUpdate,
   AlertTestResult,
+  AtomicBenchReport,
+  BacktestReport,
+  BacktestRequest,
+  EdrTelemetryScorecard,
+  ForensicExportMeta,
   LiveDetection,
   LiveProcess,
   NetworkEndpoint,
@@ -53,6 +59,22 @@ interface AiSocEnterpriseTabProps {
   savingAlerting: boolean
   testingAlerting: boolean
   lastAlertTest: AlertTestResult | null
+  aiStatus?: AiStatusResponse | null
+  probingLlm?: boolean
+  backtestReport?: BacktestReport | null
+  runningBacktest?: boolean
+  atomicBench?: AtomicBenchReport | null
+  runningBench?: boolean
+  forensicsMeta?: ForensicExportMeta | null
+  exportingForensics?: boolean
+  edrTelemetry?: EdrTelemetryScorecard | null
+  loadingEdrTelemetry?: boolean
+  onRefreshAiStatus?: (probeLlm?: boolean) => void
+  onRunSigmergeBacktest?: (req: BacktestRequest) => void
+  onRunAtomicBench?: () => void
+  onExportForensicsMeta?: () => void
+  onDownloadForensicsZip?: () => void
+  onRefreshEdrTelemetry?: () => void
   onInvestigate: (
     subjectType: SubjectType,
     subjectId: string,
@@ -64,6 +86,26 @@ interface AiSocEnterpriseTabProps {
   onSaveAlertingConfig: (cfg: AlertingConfigUpdate) => Promise<void>
   onSendTestAlert: () => Promise<void>
 }
+
+const DEFAULT_SIGMERGE_YAML = `title: Candidate Unsigned LOLBin Download Cradle
+id: sigmerge-candidate-001
+status: experimental
+level: high
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    Image|endswith:
+      - '\\certutil.exe'
+      - '\\mshta.exe'
+    CommandLine|contains:
+      - 'http://'
+      - 'https://'
+  condition: selection
+tags:
+  - attack.t1105
+`
 
 function detectWebhookChannel(url: string): string {
   const u = url.trim().toLowerCase()
@@ -91,6 +133,22 @@ export function AiSocEnterpriseTab({
   savingAlerting,
   testingAlerting,
   lastAlertTest,
+  aiStatus,
+  probingLlm = false,
+  backtestReport,
+  runningBacktest = false,
+  atomicBench,
+  runningBench = false,
+  forensicsMeta,
+  exportingForensics = false,
+  edrTelemetry,
+  loadingEdrTelemetry = false,
+  onRefreshAiStatus,
+  onRunSigmergeBacktest,
+  onRunAtomicBench,
+  onExportForensicsMeta,
+  onDownloadForensicsZip,
+  onRefreshEdrTelemetry,
   onInvestigate,
   onCompilePolicy,
   onTogglePolicy,
@@ -106,6 +164,14 @@ export function AiSocEnterpriseTab({
   const [notifyOnCritical, setNotifyOnCritical] = useState(true)
   const [deadmanEnabled, setDeadmanEnabled] = useState(true)
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null)
+
+  // v2.0 Wave 3–4 local state
+  const [backtestYaml, setBacktestYaml] = useState(DEFAULT_SIGMERGE_YAML)
+  const [backtestRuleType, setBacktestRuleType] = useState<'sigma' | 'yara'>('sigma')
+  const [backtestAutoRefine, setBacktestAutoRefine] = useState(true)
+  const [backtestArm, setBacktestArm] = useState(false)
+  const [telemetryCategoryFilter, setTelemetryCategoryFilter] = useState('ALL')
+  const [telemetrySearch, setTelemetrySearch] = useState('')
 
   useEffect(() => {
     if (!alertingConfig) return
@@ -691,6 +757,510 @@ export function AiSocEnterpriseTab({
             </div>
           </div>
         </form>
+      </section>
+
+      {/* ========================================================================
+          v2.0 Wave 3: Inline ML, Local LLM Bridge & Zero-FP SIGMERGE Backtester
+         ====================================================================== */}
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+        <section className="obsidian-panel rounded-md overflow-hidden xl:col-span-5 flex flex-col">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E222A] bg-[#13161B] px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              <Zap className="h-4 w-4 text-[#6FB38E]" />
+              <div>
+                <h2 className="text-[11px] font-semibold tracking-[0.12em] text-zinc-200 uppercase">
+                  Inline ML &amp; Local LLM Bridge (Wave 3)
+                </h2>
+                <p className="font-mono text-[9.5px] text-zinc-500">
+                  ZERO-IDLE-FOOTPRINT CHAR N-GRAM + PROVENANCE MLP · ON-DEMAND LOCAL LLM PROBE
+                </p>
+              </div>
+            </div>
+            {onRefreshAiStatus && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onRefreshAiStatus(false)}
+                  className="rounded border border-[#2B303A] bg-[#181C23] px-2 py-1 font-mono text-[9.5px] text-zinc-300 hover:bg-[#222731] cursor-pointer"
+                >
+                  SYNC
+                </button>
+                <button
+                  type="button"
+                  disabled={probingLlm}
+                  onClick={() => onRefreshAiStatus(true)}
+                  className="inline-flex items-center gap-1 rounded border border-[#24382E] bg-[#141A17] px-2 py-1 font-mono text-[9.5px] font-semibold text-[#6FB38E] hover:bg-[#19231E] disabled:opacity-50 cursor-pointer"
+                >
+                  {probingLlm && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+                  <span>PROBE LOCAL LLM</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2.5 p-3.5 font-mono text-[10px]">
+            <div className="grid grid-cols-2 gap-2">
+              <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                <div className="text-[9px] text-zinc-500">INLINE CLASSIFIER</div>
+                <div className="mt-0.5 font-semibold text-zinc-100">
+                  {aiStatus?.inline_classifier.cmdline_model || 'CmdlineHazardNet-v2'}
+                </div>
+                <div className="text-[9px] text-zinc-400 tabular-nums">
+                  {aiStatus?.classifications_total ?? 0} scored · {(aiStatus?.avg_latency_ms ?? 0).toFixed(2)} ms ·{' '}
+                  {(aiStatus?.footprint_mb ?? 0).toFixed(2)} MB
+                </div>
+              </div>
+              <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                <div className="text-[9px] text-zinc-500">PROVENANCE MLP</div>
+                <div className="mt-0.5 font-semibold text-zinc-100">
+                  {aiStatus?.provenance_mlp.architecture || '16->32->1'}
+                </div>
+                <div className="text-[9px] text-zinc-400 tabular-nums">
+                  {aiStatus?.provenance_mlp.vectors_scored ?? 0} vectors ·{' '}
+                  {aiStatus?.provenance_mlp.anomalies_detected ?? 0} anomalies
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2.5 space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-zinc-500">LOCAL LLM BRIDGE</span>
+                <span
+                  className={`rounded border px-1.5 py-0.2 text-[9px] font-semibold ${
+                    aiStatus?.llm_bridge.discovered
+                      ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                      : 'border-[#272C35] bg-[#14171D] text-zinc-400'
+                  }`}
+                >
+                  {aiStatus?.llm_bridge.discovered
+                    ? `${aiStatus.llm_bridge.discovered_provider || 'LOCAL'} READY`
+                    : `${(aiStatus?.llm_bridge.mode || 'DORMANT').toUpperCase()} · ${aiStatus?.llm_bridge.idle_ram_mb ?? 0} MB IDLE`}
+                </span>
+              </div>
+              {aiStatus?.llm_bridge.endpoint && (
+                <div className="text-[9.5px] text-zinc-300">
+                  Endpoint: {aiStatus.llm_bridge.endpoint} · Model: {aiStatus.llm_bridge.active_model || 'auto'}
+                </div>
+              )}
+              <div className="text-[9px] text-zinc-500">
+                SIGMERGE Archive: {aiStatus?.sigmerge.archived_telemetry_events ?? 0} events (24h) · Armed Rules:{' '}
+                {aiStatus?.sigmerge.armed_rules ?? 0}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Zero-FP SIGMERGE 24h Backtester */}
+        <section className="obsidian-panel rounded-md overflow-hidden xl:col-span-7 flex flex-col">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E222A] bg-[#13161B] px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              <FileCode2 className="h-4 w-4 text-zinc-400" />
+              <div>
+                <h2 className="text-[11px] font-semibold tracking-[0.12em] text-zinc-200 uppercase">
+                  Zero-FP SIGMERGE 24h Historical Backtester
+                </h2>
+                <p className="font-mono text-[9.5px] text-zinc-500">
+                  REPLAY CANDIDATE SIGMA / YARA-X RULES AGAINST ARCHIVED TELEMETRY BEFORE ARMING
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 font-mono text-[9.5px]">
+              <select
+                value={backtestRuleType}
+                onChange={(e) => setBacktestRuleType(e.target.value as 'sigma' | 'yara')}
+                className="rounded border border-[#272C35] bg-[#0A0B0D] px-2 py-1 text-zinc-200"
+              >
+                <option value="sigma">SIGMA YAML</option>
+                <option value="yara">YARA-X</option>
+              </select>
+              <label className="inline-flex items-center gap-1 text-zinc-400 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={backtestAutoRefine}
+                  onChange={(e) => setBacktestAutoRefine(e.target.checked)}
+                />
+                <span>Auto-Refine</span>
+              </label>
+              <label className="inline-flex items-center gap-1 text-zinc-400 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={backtestArm}
+                  onChange={(e) => setBacktestArm(e.target.checked)}
+                />
+                <span>Arm if Zero-FP</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="space-y-2.5 p-3.5 font-mono text-[10.5px]">
+            <textarea
+              rows={5}
+              value={backtestYaml}
+              onChange={(e) => setBacktestYaml(e.target.value)}
+              spellCheck={false}
+              className="w-full rounded border border-[#272C35] bg-[#0A0B0D] p-2.5 font-mono text-[10.5px] text-zinc-200 focus:border-zinc-500 focus:outline-none"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {onRunSigmergeBacktest && (
+                <button
+                  type="button"
+                  disabled={runningBacktest || !backtestYaml.trim()}
+                  onClick={() =>
+                    onRunSigmergeBacktest({
+                      yaml_content: backtestRuleType === 'sigma' ? backtestYaml : undefined,
+                      rule_content: backtestRuleType === 'yara' ? backtestYaml : undefined,
+                      rule_type: backtestRuleType,
+                      auto_refine: backtestAutoRefine,
+                      arm: backtestArm,
+                      window_hours: 24,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded bg-zinc-100 px-3 py-1.5 text-[10.5px] font-semibold text-zinc-950 hover:bg-white disabled:opacity-45 cursor-pointer"
+                >
+                  {runningBacktest ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                  <span>RUN 24H ZERO-FP BACKTEST</span>
+                </button>
+              )}
+
+              {backtestReport && (
+                <div className="flex flex-wrap items-center gap-2 text-[10px]">
+                  <span
+                    className={`rounded border px-2 py-0.5 font-semibold ${
+                      backtestReport.zero_fp
+                        ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                        : 'border-[#442328] bg-[#1E1416] text-[#E06464]'
+                    }`}
+                  >
+                    {backtestReport.zero_fp ? 'ZERO-FP PASS' : `${backtestReport.fp_count} FP DETECTED`}
+                  </span>
+                  <span className="text-zinc-400 tabular-nums">
+                    {backtestReport.tested_events} tested · {backtestReport.iterations_used} refine passes ·{' '}
+                    {backtestReport.elapsed_ms.toFixed(1)} ms
+                    {backtestReport.armed ? ' · ARMED' : ''}
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* ========================================================================
+          v2.0 Wave 4: Atomic MITRE Bench, Signed Forensics ZIP & 59-Cat EDR Matrix
+         ====================================================================== */}
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+        {/* Atomic MITRE Benchmark */}
+        <section className="obsidian-panel rounded-md overflow-hidden xl:col-span-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E222A] bg-[#13161B] px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-[#6FB38E]" />
+              <div>
+                <h2 className="text-[11px] font-semibold tracking-[0.12em] text-zinc-200 uppercase">
+                  Atomic MITRE ATT&amp;CK Benchmark (F20)
+                </h2>
+                <p className="font-mono text-[9.5px] text-zinc-500">
+                  SANDBOXED SYNTHETIC SUITE · ZERO HOST MUTATIONS · MTTD &amp; ZERO-FP CHECK
+                </p>
+              </div>
+            </div>
+            {onRunAtomicBench && (
+              <button
+                type="button"
+                disabled={runningBench}
+                onClick={onRunAtomicBench}
+                className="inline-flex items-center gap-1.5 rounded bg-zinc-100 px-3 py-1 font-mono text-[10px] font-semibold text-zinc-950 hover:bg-white disabled:opacity-45 cursor-pointer"
+              >
+                {runningBench ? <Loader2 className="h-3 w-3 animate-spin" /> : <Zap className="h-3 w-3" />}
+                <span>RUN ATOMIC BENCHMARK</span>
+              </button>
+            )}
+          </div>
+
+          <div className="p-3.5 font-mono text-[10px]">
+            {!atomicBench ? (
+              <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-4 text-center text-zinc-500">
+                Click RUN ATOMIC BENCHMARK to evaluate isolated synthetic detections across 11 MITRE ATT&amp;CK techniques.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-4 gap-2">
+                  <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                    <div className="text-[9px] text-zinc-500">DETECTION RATE</div>
+                    <div className="text-[14px] font-semibold text-[#6FB38E] tabular-nums">
+                      {atomicBench.detection_pct.toFixed(1)}% ({atomicBench.detected_count}/
+                      {atomicBench.total_techniques})
+                    </div>
+                  </div>
+                  <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                    <div className="text-[9px] text-zinc-500">AVG MTTD</div>
+                    <div className="text-[14px] font-semibold text-zinc-100 tabular-nums">
+                      {atomicBench.avg_mttd_ms.toFixed(2)} ms
+                    </div>
+                  </div>
+                  <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                    <div className="text-[9px] text-zinc-500">FALSE POSITIVES</div>
+                    <div
+                      className={`text-[14px] font-semibold tabular-nums ${
+                        atomicBench.false_positives === 0 ? 'text-[#6FB38E]' : 'text-[#E06464]'
+                      }`}
+                    >
+                      {atomicBench.false_positives}
+                    </div>
+                  </div>
+                  <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                    <div className="text-[9px] text-zinc-500">ISOLATION</div>
+                    <div className="text-[13px] font-semibold text-[#6FB38E]">
+                      {atomicBench.sandbox_isolated ? 'SANDBOXED' : 'LIVE'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="max-h-48 overflow-auto rounded border border-[#1E222A] bg-[#0B0D10]">
+                  <table className="w-full text-left text-[9.5px]">
+                    <thead className="border-b border-[#1E222A] bg-[#111317] text-zinc-500 uppercase">
+                      <tr>
+                        <th className="px-2.5 py-1.5">TECHNIQUE</th>
+                        <th className="px-2 py-1.5">TACTIC</th>
+                        <th className="px-2 py-1.5">MTTD</th>
+                        <th className="px-2.5 py-1.5 text-right">STATUS</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#181B22]">
+                      {atomicBench.techniques.map((t) => (
+                        <tr key={t.technique_id} className="hover:bg-[#13161B]">
+                          <td className="px-2.5 py-1 text-zinc-200">
+                            {t.technique_id} · {t.name}
+                          </td>
+                          <td className="px-2 py-1 text-zinc-400">{t.tactic}</td>
+                          <td className="px-2 py-1 text-zinc-300 tabular-nums">{t.mttd_ms.toFixed(2)} ms</td>
+                          <td className="px-2.5 py-1 text-right">
+                            <span className={t.detected ? 'text-[#6FB38E]' : 'text-[#E06464]'}>
+                              {t.detected ? 'DETECTED' : 'MISSED'}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Signed Forensics Archive Export (F21) */}
+        <section className="obsidian-panel rounded-md overflow-hidden xl:col-span-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E222A] bg-[#13161B] px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              <Code2 className="h-4 w-4 text-zinc-400" />
+              <div>
+                <h2 className="text-[11px] font-semibold tracking-[0.12em] text-zinc-200 uppercase">
+                  Signed R5-Sanitized Forensics Archive (F21)
+                </h2>
+                <p className="font-mono text-[9.5px] text-zinc-500">
+                  MANIFEST SHA-256 SIGNATURE · STANDALONE OFFLINE TIMELINE.HTML · ZERO HOST LEAKS
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {onExportForensicsMeta && (
+                <button
+                  type="button"
+                  disabled={exportingForensics}
+                  onClick={onExportForensicsMeta}
+                  className="rounded border border-[#2B303A] bg-[#181C23] px-2.5 py-1 font-mono text-[9.5px] text-zinc-300 hover:bg-[#222731] disabled:opacity-50 cursor-pointer"
+                >
+                  VERIFY MANIFEST
+                </button>
+              )}
+              {onDownloadForensicsZip && (
+                <button
+                  type="button"
+                  disabled={exportingForensics}
+                  onClick={onDownloadForensicsZip}
+                  className="inline-flex items-center gap-1.5 rounded bg-zinc-100 px-3 py-1 font-mono text-[10px] font-semibold text-zinc-950 hover:bg-white disabled:opacity-45 cursor-pointer"
+                >
+                  {exportingForensics ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                  <span>EXPORT SIGNED .ZIP</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="p-3.5 font-mono text-[10px]">
+            {!forensicsMeta ? (
+              <div className="rounded border border-[#1E222A] bg-[#0B0D10] p-4 text-center text-zinc-500">
+                Export an offline SHA-256-signed forensic archive with manifest.json, SIGNATURE.sha256, detections, provenance stories, and standalone timeline.html.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#1E222A] bg-[#0B0D10] px-3 py-2">
+                  <span className="text-zinc-200">Bundle: {forensicsMeta.bundle_id}</span>
+                  <span className="text-[#6FB38E]">
+                    {forensicsMeta.entry_count} entries · {(forensicsMeta.total_bytes / 1024).toFixed(1)} KB ·{' '}
+                    {forensicsMeta.r5_sanitized ? 'R5 SANITIZED' : 'UNSANITIZED'}
+                  </span>
+                </div>
+                <div className="rounded border border-[#1E222A] bg-[#0B0D10] px-3 py-1.5 text-[9.5px] text-zinc-400">
+                  SIGNATURE.sha256: <span className="text-zinc-200">{forensicsMeta.signature_sha256}</span>
+                </div>
+                <div className="max-h-36 overflow-auto rounded border border-[#1E222A] bg-[#0B0D10] p-2 space-y-1">
+                  {forensicsMeta.entries.map((entry) => (
+                    <div key={entry.path} className="flex items-center justify-between gap-2 text-[9.5px]">
+                      <span className="text-zinc-300">{entry.path}</span>
+                      <span className="text-zinc-500 tabular-nums">
+                        {entry.sha256.slice(0, 14)}… ({entry.size_bytes} B)
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* EDR-Telemetry.com 59-Category Scorecard (F23) */}
+      <section className="obsidian-panel rounded-md overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E222A] bg-[#13161B] px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            <Sliders className="h-4 w-4 text-[#6FB38E]" />
+            <div>
+              <h2 className="text-[11px] font-semibold tracking-[0.12em] text-zinc-200 uppercase">
+                Windows EDR-Telemetry.com Live Scorecard (F23)
+              </h2>
+              <p className="font-mono text-[9.5px] text-zinc-500">
+                DYNAMIC SENSOR COVERAGE AUDIT VS SYSMON, WAZUH &amp; OSQUERY BASELINES
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
+            {edrTelemetry && (
+              <span className="rounded border border-[#24382E] bg-[#141A17] px-2 py-0.5 font-semibold text-[#6FB38E] tabular-nums">
+                WEIGHTED SCORE: {edrTelemetry.weighted_score_pct.toFixed(1)}% ({edrTelemetry.yes_count} YES ·{' '}
+                {edrTelemetry.partial_count} PARTIAL · {edrTelemetry.no_count} NO)
+              </span>
+            )}
+            {onRefreshEdrTelemetry && (
+              <button
+                type="button"
+                disabled={loadingEdrTelemetry}
+                onClick={onRefreshEdrTelemetry}
+                className="rounded border border-[#2B303A] bg-[#181C23] px-2.5 py-1 text-[9.5px] text-zinc-300 hover:bg-[#222731] disabled:opacity-50 cursor-pointer"
+              >
+                {loadingEdrTelemetry ? 'AUDITING…' : 'REFRESH MATRIX'}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="space-y-3 p-3.5 font-mono text-[10px]">
+          {edrTelemetry && edrTelemetry.comparison_baseline.length > 0 && (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="rounded border border-[#24382E] bg-[#141A17] p-2">
+                <div className="text-[9px] text-[#6FB38E]">TRACEBOX v2.0 (LIVE)</div>
+                <div className="text-[15px] font-bold text-zinc-100 tabular-nums">
+                  {edrTelemetry.weighted_score_pct.toFixed(1)}%
+                </div>
+              </div>
+              {edrTelemetry.comparison_baseline.map((b) => (
+                <div key={b.name} className="rounded border border-[#1E222A] bg-[#0B0D10] p-2">
+                  <div className="text-[9px] text-zinc-500">{b.name.toUpperCase()}</div>
+                  <div className="text-[15px] font-semibold text-zinc-300 tabular-nums">
+                    {b.weighted_score_pct.toFixed(1)}%
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1">
+              {[
+                'ALL',
+                ...Array.from(
+                  new Set(
+                    (edrTelemetry?.entries ?? [])
+                      .map((e) => e.category.trim())
+                      .filter((c) => c.length > 0),
+                  ),
+                ),
+              ].map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setTelemetryCategoryFilter(cat)}
+                  className={`rounded border px-2 py-0.5 text-[9.5px] cursor-pointer ${
+                    telemetryCategoryFilter === cat
+                      ? 'border-[#3D311E] bg-[#1C1812] text-[#D4A24C]'
+                      : 'border-[#272C35] bg-[#14171D] text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+            <input
+              type="text"
+              value={telemetrySearch}
+              onChange={(e) => setTelemetrySearch(e.target.value)}
+              placeholder="Filter subcategory or sensor…"
+              className="w-56 rounded border border-[#272C35] bg-[#0A0B0D] px-2.5 py-1 text-[10.5px] text-zinc-200 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="max-h-72 overflow-auto rounded border border-[#1E222A] bg-[#0B0D10]">
+            <table className="w-full text-left text-[10px]">
+              <thead className="sticky top-0 border-b border-[#1E222A] bg-[#111317] text-[9px] text-zinc-500 uppercase">
+                <tr>
+                  <th className="px-3 py-1.5">CATEGORY</th>
+                  <th className="px-3 py-1.5">SUBCATEGORY</th>
+                  <th className="px-3 py-1.5">SENSOR</th>
+                  <th className="px-3 py-1.5 text-right">STATUS</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#181B22]">
+                {(edrTelemetry?.entries ?? [])
+                  .filter((e) => {
+                    if (
+                      telemetryCategoryFilter !== 'ALL' &&
+                      e.category !== telemetryCategoryFilter
+                    ) {
+                      return false
+                    }
+                    const q = telemetrySearch.trim().toLowerCase()
+                    if (!q) return true
+                    return `${e.category} ${e.subcategory} ${e.source_sensor} ${e.detail}`
+                      .toLowerCase()
+                      .includes(q)
+                  })
+                  .map((e) => (
+                    <tr key={e.id} className="hover:bg-[#13161B]">
+                      <td className="px-3 py-1 text-zinc-400">{e.category}</td>
+                      <td className="px-3 py-1 text-zinc-200" title={e.detail}>
+                        {e.subcategory}
+                      </td>
+                      <td className="px-3 py-1 text-zinc-400">{e.source_sensor}</td>
+                      <td className="px-3 py-1 text-right">
+                        <span
+                          className={`rounded border px-1.5 py-0.2 text-[9px] font-semibold ${
+                            e.status === 'Yes'
+                              ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                              : e.status === 'No'
+                                ? 'border-[#442328] bg-[#1E1416] text-[#E06464]'
+                                : 'border-[#3D311E] bg-[#1C1812] text-[#D4A24C]'
+                          }`}
+                        >
+                          {e.status}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
       </section>
     </div>
   )

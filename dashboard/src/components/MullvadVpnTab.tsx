@@ -42,6 +42,8 @@ import type {
   MullvadSplitTunnelRequest,
   MullvadStatus,
   MullvadThreatDefenseUpdate,
+  SplitProxyStatus,
+  SplitProxyUpdateRequest,
 } from '../types'
 import { copyText, formatDateTime, formatTimeShort } from '../utils'
 
@@ -54,6 +56,12 @@ interface MullvadVpnTabProps {
   loadingRelays: boolean
   desktopStatus: DesktopStatus | null
   desktopBusyAction: string | null
+  splitProxy?: SplitProxyStatus | null
+  updatingSplitProxy?: boolean
+  splitProxyPac?: string | null
+  onRefreshSplitProxy?: () => Promise<void>
+  onUpdateSplitProxy?: (req: SplitProxyUpdateRequest) => Promise<void>
+  onLoadSplitProxyPac?: () => Promise<void>
   onRefreshStatus: () => Promise<void>
   onRefreshRelays: (forceRefresh?: boolean) => Promise<void>
   onConnect: () => Promise<void>
@@ -149,6 +157,12 @@ export function MullvadVpnTab({
   loadingRelays,
   desktopStatus,
   desktopBusyAction,
+  splitProxy,
+  updatingSplitProxy = false,
+  splitProxyPac,
+  onRefreshSplitProxy,
+  onUpdateSplitProxy,
+  onLoadSplitProxyPac,
   onRefreshStatus,
   onRefreshRelays,
   onConnect,
@@ -166,6 +180,8 @@ export function MullvadVpnTab({
 }: MullvadVpnTabProps) {
   const [copiedKey, setCopiedKey] = useState(false)
   const [copiedIp, setCopiedIp] = useState(false)
+  const [copiedPac, setCopiedPac] = useState(false)
+  const [splitDomainInput, setSplitDomainInput] = useState('')
   const [relaySearch, setRelaySearch] = useState('')
   const [ownedOnly, setOwnedOnly] = useState(false)
   const [expandedCountries, setExpandedCountries] = useState<Record<string, boolean>>({})
@@ -1535,7 +1551,7 @@ export function MullvadVpnTab({
 
                 <div className="rounded border border-[#1E222A] bg-[#0A0B0D] p-2.5 font-mono">
                   <div className="text-[9px] text-zinc-500 uppercase">
-                    {isPureRustV5 ? 'PURE RUST ENGINE' : 'SENSOR :8787'}
+                    {isPureRustV5 ? 'PURE RUST ENGINE' : 'SENSOR :5178'}
                   </div>
                   <div
                     className={`mt-1 text-[12px] font-semibold uppercase ${
@@ -1616,7 +1632,7 @@ export function MullvadVpnTab({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-mono text-[10px] text-zinc-500">
                   {isRustNative
-                    ? `Engine URL: ${desktopStatus?.engine_supervisor.engine_url ?? 'http://127.0.0.1:8787'} · Uptime ${formatUptime(desktopStatus?.engine_supervisor.uptime_secs)}`
+                    ? `Engine URL: ${desktopStatus?.engine_supervisor.engine_url ?? 'http://127.0.0.1:5178'} · Uptime ${formatUptime(desktopStatus?.engine_supervisor.uptime_secs)}`
                     : 'Run compiled tracebox.exe to enable native tray, HKCU autostart & job-object control.'}
                 </div>
 
@@ -1649,6 +1665,182 @@ export function MullvadVpnTab({
                     )}
                     <span>HIDE TO TRAY</span>
                   </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* v2.0 Wave 3: Per-Domain Split-Proxy & PAC Helper */}
+          <section className="obsidian-panel rounded-md overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E222A] bg-[#13161B] px-4 py-3">
+              <div className="flex items-center gap-2">
+                <Globe className="h-4 w-4 text-[#6FB38E]" />
+                <div>
+                  <h3 className="text-[11px] font-semibold tracking-[0.12em] text-zinc-200 uppercase">
+                    Per-Domain Split-Proxy &amp; PAC Engine (127.0.0.1)
+                  </h3>
+                  <p className="font-mono text-[9.5px] text-zinc-500">
+                    SOCKS5 / HTTP CONNECT · SPLIT-DNS · SSRF-GUARDED ALLOWLIST · MULLVAD SPLIT-TUNNEL HELPER
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`rounded border px-2 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${
+                    splitProxy?.enabled
+                      ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                      : 'border-[#272C35] bg-[#14171D] text-zinc-400'
+                  }`}
+                >
+                  {splitProxy?.enabled ? 'PROXY ARMED' : 'STANDBY'}
+                </span>
+                {onRefreshSplitProxy && (
+                  <button
+                    type="button"
+                    onClick={() => void onRefreshSplitProxy()}
+                    className="rounded border border-[#2B303A] bg-[#181C23] px-2 py-1 font-mono text-[9.5px] text-zinc-300 hover:bg-[#222731] cursor-pointer"
+                  >
+                    SYNC
+                  </button>
+                )}
+                {onUpdateSplitProxy && (
+                  <button
+                    type="button"
+                    disabled={updatingSplitProxy}
+                    onClick={() => void onUpdateSplitProxy({ enabled: !(splitProxy?.enabled ?? false) })}
+                    className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 font-mono text-[9.5px] font-semibold cursor-pointer disabled:opacity-50 ${
+                      splitProxy?.enabled
+                        ? 'border-[#442328] bg-[#1E1416] text-[#E06464]'
+                        : 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                    }`}
+                  >
+                    {updatingSplitProxy && <Loader2 className="h-3 w-3 animate-spin" />}
+                    <span>{splitProxy?.enabled ? 'DISABLE PROXY' : 'ENABLE SPLIT-PROXY'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 p-3.5 font-mono text-[10.5px] lg:grid-cols-2">
+              <div className="space-y-2 rounded border border-[#1E222A] bg-[#0B0D10] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-zinc-300">
+                  <span>SOCKS5: {splitProxy?.socks5_addr || '127.0.0.1:1080'}</span>
+                  <span>HTTP: {splitProxy?.http_addr || '127.0.0.1:8118'}</span>
+                  <span>DNS: {splitProxy?.split_dns_addr || '127.0.0.1:5353'}</span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-400">
+                  <span>
+                    Active/Total Conn: {splitProxy?.active_connections ?? 0}/
+                    {splitProxy?.total_connections ?? 0}
+                  </span>
+                  <span>
+                    SSRF Blocked: {splitProxy?.ssrf_blocked_count ?? 0} · Allowlist Blocked:{' '}
+                    {splitProxy?.allowlist_blocked_count ?? 0}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const pacFull = `${window.location.origin}${splitProxy?.pac_url || '/proxy.pac'}`
+                      void copyText(pacFull)
+                      setCopiedPac(true)
+                      setTimeout(() => setCopiedPac(false), 1600)
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-[#2B303A] bg-[#181C23] px-2 py-1 text-[9.5px] text-zinc-200 hover:bg-[#222731] cursor-pointer"
+                  >
+                    {copiedPac ? <Check className="h-3 w-3 text-[#6FB38E]" /> : <Copy className="h-3 w-3" />}
+                    <span>{copiedPac ? 'COPIED PAC URL' : 'COPY PAC URL'}</span>
+                  </button>
+                  {onLoadSplitProxyPac && (
+                    <button
+                      type="button"
+                      onClick={() => void onLoadSplitProxyPac()}
+                      className="rounded border border-[#2B303A] bg-[#181C23] px-2 py-1 text-[9.5px] text-zinc-300 hover:bg-[#222731] cursor-pointer"
+                    >
+                      PREVIEW proxy.pac
+                    </button>
+                  )}
+                  {onUpdateSplitProxy && (
+                    <button
+                      type="button"
+                      disabled={updatingSplitProxy}
+                      onClick={() =>
+                        void onUpdateSplitProxy({
+                          exclude_mullvad_app: !(splitProxy?.mullvad_app_excluded ?? false),
+                        })
+                      }
+                      className="rounded border border-[#272C35] bg-[#14171D] px-2 py-1 text-[9.5px] text-zinc-300 hover:border-zinc-500 cursor-pointer"
+                    >
+                      MULLVAD SPLIT-APP: {splitProxy?.mullvad_app_excluded ? 'EXCLUDED' : 'INCLUDE'}
+                    </button>
+                  )}
+                </div>
+                {splitProxyPac && (
+                  <pre className="max-h-24 overflow-auto rounded border border-[#1E222A] bg-[#090A0C] p-2 text-[9.5px] text-zinc-400">
+                    {splitProxyPac}
+                  </pre>
+                )}
+              </div>
+
+              <div className="space-y-2 rounded border border-[#1E222A] bg-[#0B0D10] p-3">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    const d = splitDomainInput.trim().toLowerCase()
+                    if (!d || !onUpdateSplitProxy) return
+                    const cur = splitProxy?.domains ?? []
+                    if (!cur.includes(d)) {
+                      void onUpdateSplitProxy({ domains: [...cur, d] })
+                    }
+                    setSplitDomainInput('')
+                  }}
+                  className="flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={splitDomainInput}
+                    onChange={(e) => setSplitDomainInput(e.target.value)}
+                    placeholder="Add split-tunnel domain (e.g. .internal.example)…"
+                    className="flex-1 rounded border border-[#272C35] bg-[#090A0C] px-2.5 py-1 text-[10.5px] text-zinc-200 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={updatingSplitProxy || !splitDomainInput.trim() || !onUpdateSplitProxy}
+                    className="rounded bg-zinc-100 px-2.5 py-1 text-[10px] font-semibold text-zinc-950 hover:bg-white disabled:opacity-45 cursor-pointer"
+                  >
+                    ADD DOMAIN
+                  </button>
+                </form>
+                <div className="flex flex-wrap gap-1.5">
+                  {(splitProxy?.domains ?? []).length === 0 ? (
+                    <span className="text-[10px] text-zinc-500">
+                      No split-proxy domains configured (allowlist-only egress guard).
+                    </span>
+                  ) : (
+                    (splitProxy?.domains ?? []).map((dom) => (
+                      <span
+                        key={dom}
+                        className="inline-flex items-center gap-1 rounded border border-[#272C35] bg-[#14171D] px-2 py-0.5 text-[10px] text-zinc-200"
+                      >
+                        <span>{dom}</span>
+                        {onUpdateSplitProxy && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onUpdateSplitProxy({
+                                domains: (splitProxy?.domains ?? []).filter((x) => x !== dom),
+                              })
+                            }
+                            className="text-zinc-500 hover:text-[#E06464] cursor-pointer"
+                            title={`Remove ${dom}`}
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        )}
+                      </span>
+                    ))
+                  )}
                 </div>
               </div>
             </div>
