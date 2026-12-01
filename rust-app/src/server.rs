@@ -390,6 +390,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/tracebox/v2/bench/atomic", post(tracebox_v2_bench_atomic))
         .route("/api/tracebox/v2/forensics/export", post(tracebox_v2_forensics_export))
         .route("/api/tracebox/v2/edr-telemetry", get(tracebox_v2_edr_telemetry))
+        // ===== v2.0 GPU Compute Offload & Low-CPU Efficiency Endpoints =====
+        .route("/api/tracebox/v2/gpu/status", get(tracebox_v2_gpu_status))
+        .route("/api/tracebox/v2/gpu/toggle", post(tracebox_v2_gpu_toggle))
+        .route("/api/tracebox/v2/gpu/benchmark", post(tracebox_v2_gpu_benchmark))
         // ===== Native In-Process WebSocket Live Stream =====
         .route("/ws/live", get(ws_live_handler))
         // ===== Embedded React UI Static Server + SPA Fallback =====
@@ -1763,6 +1767,71 @@ async fn tracebox_v2_edr_telemetry(
     Json(scorecard).into_response()
 }
 
+async fn tracebox_v2_gpu_status(State(state): State<Arc<AppState>>) -> Response {
+    let eng = Arc::clone(&state.engine);
+    let st = tokio::task::spawn_blocking(move || eng.get_gpu_compute_status())
+        .await
+        .unwrap_or_default();
+    Json(st).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct GpuToggleBody {
+    enabled: bool,
+}
+
+async fn tracebox_v2_gpu_toggle(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed: GpuToggleBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "detail": format!("Invalid JSON body: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let eng = Arc::clone(&state.engine);
+    let st = tokio::task::spawn_blocking(move || eng.set_gpu_compute_enabled(parsed.enabled))
+        .await
+        .unwrap_or_default();
+    Json(st).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GpuBenchmarkBody {
+    size_mb: Option<usize>,
+}
+
+async fn tracebox_v2_gpu_benchmark(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed: GpuBenchmarkBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        GpuBenchmarkBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "detail": format!("Invalid JSON body: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let size_mb = parsed.size_mb.unwrap_or(8).clamp(1, 32);
+    let eng = Arc::clone(&state.engine);
+    let res = tokio::task::spawn_blocking(move || eng.run_gpu_benchmark(size_mb))
+        .await
+        .unwrap_or_default();
+    Json(res).into_response()
+}
+
 // ============================================================================
 // Native In-Process WebSocket Broadcaster (`/ws/live`)
 // ============================================================================
@@ -2188,6 +2257,50 @@ mod tests {
         assert!(ai_v2["model_bytes"].as_u64().unwrap_or(0) > 0);
         assert!(ai_v2.get("sigmerge").is_some());
         assert!(ai_v2.get("llm_bridge").is_some());
+
+        let gpu_st: Value = client
+            .get(format!("{base}/api/tracebox/v2/gpu/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(gpu_st.get("adapter_name").is_some());
+        assert!(gpu_st.get("cpu_efficiency").is_some());
+
+        let gpu_off: Value = client
+            .post(format!("{base}/api/tracebox/v2/gpu/toggle"))
+            .json(&json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gpu_off["enabled"].as_bool(), Some(false));
+        let gpu_on: Value = client
+            .post(format!("{base}/api/tracebox/v2/gpu/toggle"))
+            .json(&json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gpu_on["enabled"].as_bool(), Some(true));
+
+        let gpu_bench: Value = client
+            .post(format!("{base}/api/tracebox/v2/gpu/benchmark"))
+            .json(&json!({ "size_mb": 2 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gpu_bench["flags_exact_match"].as_bool(), Some(true));
+        assert!(gpu_bench["max_entropy_delta"].as_f64().unwrap_or(1.0) <= 0.005);
 
         let bt_ok: Value = client
             .post(format!("{base}/api/tracebox/v2/ai/backtest"))

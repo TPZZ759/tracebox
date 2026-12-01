@@ -1948,11 +1948,58 @@ fn vault_matches_path(vault: &InternalVault, candidate_norm: &str) -> bool {
         return false;
     }
     if vault.is_dir_vault {
-        candidate_norm == vault.norm_path
-            || candidate_norm.starts_with(&format!("{}\\", vault.norm_path))
+        if candidate_norm == vault.norm_path {
+            return true;
+        }
+        let prefix = format!("{}\\", vault.norm_path);
+        if !candidate_norm.starts_with(&prefix) {
+            return false;
+        }
+        // For dev_ai directory vaults (~/.gemini, ~/.codex, ~/.cursor), ignore high-churn
+        // IDE/agent session logs, transcripts, scratch files, and caches while keeping full
+        // protection on auth tokens, JSON configs, keys, and SQLite credential stores.
+        if vault.target.category == "dev_ai" {
+            let rel = &candidate_norm[prefix.len()..];
+            if is_dev_ai_non_credential_artifact(rel) {
+                return false;
+            }
+        }
+        true
     } else {
         candidate_norm == vault.norm_path
     }
+}
+
+fn is_dev_ai_non_credential_artifact(rel_norm: &str) -> bool {
+    let wrapped = format!("\\{rel_norm}\\");
+    const IGNORED_SEGMENTS: &[&str] = &[
+        "\\brain\\",
+        "\\scratch\\",
+        "\\logs\\",
+        "\\.system_generated\\",
+        "\\tmp\\",
+        "\\temp\\",
+        "\\cache\\",
+        "\\sessions\\",
+        "\\history\\",
+        "\\conversations\\",
+        "\\code_tracker\\",
+        "\\annotations\\",
+        "\\browser_recordings\\",
+        "\\knowledge\\",
+        "\\implicit\\",
+        "\\extensions\\",
+        "\\telemetry\\",
+    ];
+    if IGNORED_SEGMENTS.iter().any(|seg| wrapped.contains(seg)) {
+        return true;
+    }
+    rel_norm.ends_with(".log")
+        || rel_norm.ends_with(".jsonl")
+        || rel_norm.ends_with(".pb")
+        || rel_norm.ends_with(".png")
+        || rel_norm.ends_with(".jpg")
+        || rel_norm.ends_with(".md")
 }
 
 fn path_covers(armed_norm: &str, vault_norm: &str) -> bool {
@@ -2815,5 +2862,40 @@ mod tests {
         let valid_tmp = std::env::temp_dir().join("tracebox_p99_r2_valid_check");
         let ok = resolve_browser_user_data_dir("chrome", Some(&valid_tmp.to_string_lossy()));
         assert!(ok.is_ok(), "normal TempDir path must still succeed: {ok:?}");
+    }
+
+    #[test]
+    fn dev_ai_dir_vault_ignores_session_logs_but_catches_oauth_creds() {
+        let vault = WatchedVault {
+            target: CredentialVaultTarget {
+                id: "gemini_dir".to_string(),
+                name: "Gemini CLI Credentials (~/.gemini)".to_string(),
+                category: "dev_ai".to_string(),
+                path: r"C:\Users\Analyst\.gemini".to_string(),
+                exists: true,
+                watched: true,
+                sacl_armed: false,
+                trusted_owners: vec!["node.exe".to_string()],
+                access_alerts: 0,
+            },
+            norm_path: normalize_win_path(r"C:\Users\Analyst\.gemini"),
+            is_dir_vault: true,
+        };
+        assert!(vault_matches_path(
+            &vault,
+            &normalize_win_path(r"C:\Users\Analyst\.gemini\oauth_creds.json")
+        ));
+        assert!(vault_matches_path(
+            &vault,
+            &normalize_win_path(r"C:\Users\Analyst\.gemini\google_accounts.json")
+        ));
+        assert!(!vault_matches_path(
+            &vault,
+            &normalize_win_path(r"C:\Users\Analyst\.gemini\ide\brain\conv1\logs\transcript.jsonl")
+        ));
+        assert!(!vault_matches_path(
+            &vault,
+            &normalize_win_path(r"C:\Users\Analyst\.gemini\ide\scratch\temp.log")
+        ));
     }
 }

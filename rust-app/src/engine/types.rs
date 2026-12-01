@@ -1873,3 +1873,59 @@ pub struct EdrTelemetryScorecard {
     pub entries: Vec<EdrTelemetryEntry>,
     pub comparison_baseline: Vec<EdrBaselineComparison>,
 }
+
+// ============================================================================
+// GPU Compute Offload & Low-CPU Efficiency Telemetry
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CpuEfficiencyStatus {
+    pub eco_qos_applied: bool,
+    pub thread_priority_mode: String,
+    pub watchdog_mode: String,
+    pub watchdog_interval_ms: u64,
+    pub watchdog_pid_diff_skips: u64,
+    pub ws_active_clients: usize,
+    pub telemetry_interval_ms: u64,
+    pub memory_dirty_cache_hits: u64,
+    pub memory_dirty_cache_misses: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GpuComputeStatus {
+    pub enabled: bool,
+    pub available: bool,
+    pub backend: String,
+    pub adapter_name: String,
+    pub vendor: String,
+    pub dedicated_vram_mb: u64,
+    pub shader_model: String,
+    pub min_offload_bytes: usize,
+    pub buffers_offloaded: u64,
+    pub cpu_fallback_buffers: u64,
+    pub total_bytes_gpu_scanned: u64,
+    pub total_mb_gpu_scanned: f64,
+    pub total_pages_gpu_scanned: u64,
+    pub pages_flagged_suspicious: u64,
+    pub yara_regions_prefiltered_skipped: u64,
+    pub last_dispatch_ms: f64,
+    pub avg_throughput_gbps: f64,
+    pub fallback_reason: Option<String>,
+    pub cpu_efficiency: CpuEfficiencyStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GpuBenchmarkResult {
+    pub backend_used: String,
+    pub adapter_name: String,
+    pub payload_mb: f64,
+    pub page_count: usize,
+    pub gpu_elapsed_ms: f64,
+    pub cpu_elapsed_ms: f64,
+    pub speedup_ratio: f64,
+    pub gpu_throughput_gbps: f64,
+    pub cpu_throughput_gbps: f64,
+    pub max_entropy_delta: f64,
+    pub flags_exact_match: bool,
+    pub flagged_pages: usize,
+}

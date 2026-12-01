@@ -30,6 +30,8 @@ import type {
   FirewallRuleResult,
   ForensicExportMeta,
   FrontierStatus,
+  GpuBenchmarkResult,
+  GpuComputeStatus,
   HardeningCheck,
   KernelPosture,
   LanDevice,
@@ -1602,6 +1604,26 @@ export const traceboxApi = {
         }
       }),
     }
+  },
+
+  async getGpuStatus(): Promise<GpuComputeStatus> {
+    return fetchJson<GpuComputeStatus>(`${TRACEBOX_BASE}/v2/gpu/status`)
+  },
+
+  async toggleGpuCompute(enabled: boolean): Promise<GpuComputeStatus> {
+    return fetchJson<GpuComputeStatus>(`${TRACEBOX_BASE}/v2/gpu/toggle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    })
+  },
+
+  async runGpuBenchmark(sizeMb = 8): Promise<GpuBenchmarkResult> {
+    return fetchJson<GpuBenchmarkResult>(`${TRACEBOX_BASE}/v2/gpu/benchmark`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ size_mb: sizeMb }),
+    })
   },
 }
 

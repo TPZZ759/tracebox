@@ -273,6 +273,23 @@ fn ps_safe(value: &str, max_len: usize) -> String {
     out.trim().to_string()
 }
 
+/// Converts CMD-style `%USERPROFILE%` / `%LOCALAPPDATA%` / `%APPDATA%` placeholders
+/// into native PowerShell `$env:...` syntax after `ps_safe` sanitization.
+fn to_powershell_env_path(sanitized: &str) -> String {
+    let mut out = sanitized.to_string();
+    for (cmd_tok, ps_tok) in [
+        ("%USERPROFILE%", "$env:USERPROFILE"),
+        ("%userprofile%", "$env:USERPROFILE"),
+        ("%LOCALAPPDATA%", "$env:LOCALAPPDATA"),
+        ("%localappdata%", "$env:LOCALAPPDATA"),
+        ("%APPDATA%", "$env:APPDATA"),
+        ("%appdata%", "$env:APPDATA"),
+    ] {
+        out = out.replace(cmd_tok, ps_tok);
+    }
+    out
+}
+
 fn ps_label(value: &str, max_len: usize) -> String {
     let mut out = String::new();
     let mut last_dash = false;
@@ -2134,13 +2151,15 @@ fn investigate_detection(subject_id: &str, ctx: &Map<String, Value>) -> DossierC
             if recent_procs.is_empty() { String::new() } else { format!("Active processes at trip time: {}. ", recent_procs.iter().take(3).cloned().collect::<Vec<_>>().join(", ")) }
         );
 
-        let safe_path = ps_safe(&file_path, 220);
-        let safe_dir = file_path
-            .rsplit_once('\\')
-            .map(|(d, _)| ps_safe(d, 200))
-            .unwrap_or_else(|| CANARY_VAULT_PATH.to_string());
+        let safe_path = to_powershell_env_path(&ps_safe(&file_path, 220));
+        let safe_dir = to_powershell_env_path(
+            &file_path
+                .rsplit_once('\\')
+                .map(|(d, _)| ps_safe(d, 200))
+                .unwrap_or_else(|| CANARY_VAULT_PATH.to_string()),
+        );
         let windows_firewall_ps1 = [
-            format!("# tracebox v1 — Canary Vault Trip Containment ({})", ps_safe(&file_name, 80)),
+            format!("# tracebox v2 — Canary Vault Trip Containment ({})", ps_safe(&file_name, 80)),
             format!("Get-FileHash -Path \"{safe_path}\" -Algorithm SHA256 -ErrorAction SilentlyContinue"),
             format!("# Audit processes created in the last 5 minutes and external sockets on {}:", ps_safe(&host, 64)),
             "Get-Process | Where-Object { $_.StartTime -gt (Get-Date).AddMinutes(-5) } -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, Path, StartTime".to_string(),

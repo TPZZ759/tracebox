@@ -21,6 +21,7 @@ import type {
   DesktopStatus,
   EtwSpineStatus,
   FrontierStatus,
+  GpuComputeStatus,
   HostInfo,
   KernelPosture,
   LiveMetrics,
@@ -57,6 +58,7 @@ interface TopTelemetryBarProps {
   sensorStatus?: SensorStatusSnapshot | null
   byovdStatus?: ByovdStatusResponse | null
   surveillanceStatus?: SurveillanceStatus | null
+  gpuStatus?: GpuComputeStatus | null
   wsStatus: 'connected' | 'connecting' | 'disconnected'
   armedPolicyCount: number
   auditResult: AuditVerifyResult | null
@@ -172,6 +174,7 @@ export function TopTelemetryBar({
   sensorStatus,
   byovdStatus,
   surveillanceStatus,
+  gpuStatus,
   wsStatus,
   armedPolicyCount,
   auditResult,
@@ -754,6 +757,21 @@ export function TopTelemetryBar({
                 alert={surveillanceStatus.keylogger_alerts > 0}
                 title={`Anti-Surveillance Guard: ${surveillanceStatus.clipper_rollbacks} clipper rollbacks · ${surveillanceStatus.clickfix_detections} ClickFix blocks`}
                 onClick={() => onTabChange('deception')}
+              />
+            )}
+            {gpuStatus && (
+              <PosturePill
+                label="GPU COMPUTE"
+                status={
+                  gpuStatus.available && gpuStatus.enabled
+                    ? `${gpuStatus.vendor.toUpperCase()} D3D11`
+                    : gpuStatus.available
+                      ? 'PAUSED'
+                      : 'CPU FALLBACK'
+                }
+                active={gpuStatus.available && gpuStatus.enabled}
+                title={`GPU Offload: ${gpuStatus.adapter_name} (${gpuStatus.dedicated_vram_mb} MiB VRAM · ${gpuStatus.shader_model}) · Offloaded ${gpuStatus.total_mb_gpu_scanned.toFixed(1)} MiB · EcoQoS E-Core: ${gpuStatus.cpu_efficiency.eco_qos_applied ? 'ON' : 'PENDING'}`}
+                onClick={() => onTabChange('edr')}
               />
             )}
             {desktopStatus?.tray_active && (

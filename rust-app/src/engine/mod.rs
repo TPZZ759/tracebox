@@ -8,6 +8,7 @@ pub mod credential_guard;
 pub mod edr_telemetry;
 pub mod etw;
 pub mod forensic_export;
+pub mod gpu_compute;
 pub mod memory_yara;
 pub mod ml_classifier;
 pub mod netpulse;
@@ -31,7 +32,7 @@ pub mod wire_dpi;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -51,8 +52,9 @@ use crate::engine::byovd::ByovdHunter;
 use crate::engine::canary::{default_canary_dir, LiveCanaryWatcher};
 use crate::engine::credential_guard::{resolve_browser_user_data_dir, CredentialVaultGuard};
 use crate::engine::etw::EtwSpine;
+use crate::engine::gpu_compute::{apply_background_ecore_priority, GpuComputeEngine};
 use crate::engine::memory_yara::{
-    scan_priority_processes, scan_process_memory, AntiEvasionMonitor, YaraXEngine,
+    scan_priority_processes_with_gpu, scan_process_memory_with_gpu, AntiEvasionMonitor, YaraXEngine,
 };
 use crate::engine::ml_classifier::InlineMlEngine;
 use crate::engine::netpulse::{collect_dns_cache, NetPulseVaultReader};
@@ -159,6 +161,7 @@ pub struct TraceboxEngine {
     pub ml_classifier: Arc<InlineMlEngine>,
     pub sigmerge: Arc<SigmergeEngine>,
     pub split_proxy: Arc<SplitProxyManager>,
+    pub gpu_compute: Arc<GpuComputeEngine>,
     pub http_client: reqwest::Client,
     pub ws_tx: broadcast::Sender<WsEnvelope>,
 
@@ -179,7 +182,7 @@ pub struct TraceboxEngine {
     cached_capture_mode: RwLock<Option<String>>,
     cached_llm_status: RwLock<LocalLlmBridgeStatus>,
 
-    // Deduplication trackers
+    // Deduplication & CPU efficiency trackers
     seen_sysmon_ids: Mutex<HashSet<String>>,
     seen_sacl_ids: Mutex<HashSet<String>>,
     seen_sigma_procs: Mutex<HashSet<(u32, String)>>,
@@ -187,6 +190,12 @@ pub struct TraceboxEngine {
     seen_yarax_paths: Mutex<HashSet<String>>,
     seen_eventlog_ids: Mutex<HashSet<String>>,
     sysmon_push_active: AtomicBool,
+    eco_qos_applied: AtomicBool,
+    watchdog_pid_diff_skips: AtomicU64,
+    watchdog_known_pids: Mutex<(HashSet<u32>, Instant)>,
+    memory_dirty_cache: Mutex<HashMap<u32, (u64, Instant, MemoryScanResult)>>,
+    memory_dirty_hits: AtomicU64,
+    memory_dirty_misses: AtomicU64,
     enforcer_latency_sum_ms: Mutex<(f64, u64)>,
     runtime_handle: RwLock<Option<tokio::runtime::Handle>>,
 }
@@ -276,6 +285,7 @@ impl TraceboxEngine {
         let ml_classifier = Arc::new(InlineMlEngine::new());
         let sigmerge = Arc::new(SigmergeEngine::new());
         let split_proxy = Arc::new(SplitProxyManager::new());
+        let gpu_compute = Arc::new(GpuComputeEngine::new());
 
         let (ws_tx, _) = broadcast::channel(256);
 
@@ -317,6 +327,7 @@ impl TraceboxEngine {
             ml_classifier,
             sigmerge,
             split_proxy,
+            gpu_compute,
             http_client,
             ws_tx,
             last_sample: RwLock::new(initial_sample),
@@ -347,6 +358,12 @@ impl TraceboxEngine {
             seen_yarax_paths: Mutex::new(HashSet::new()),
             seen_eventlog_ids: Mutex::new(HashSet::new()),
             sysmon_push_active: AtomicBool::new(false),
+            eco_qos_applied: AtomicBool::new(false),
+            watchdog_pid_diff_skips: AtomicU64::new(0),
+            watchdog_known_pids: Mutex::new((HashSet::new(), Instant::now())),
+            memory_dirty_cache: Mutex::new(HashMap::new()),
+            memory_dirty_hits: AtomicU64::new(0),
+            memory_dirty_misses: AtomicU64::new(0),
             enforcer_latency_sum_ms: Mutex::new((0.0, 0)),
             runtime_handle: RwLock::new(tokio::runtime::Handle::try_current().ok()),
         });
@@ -586,7 +603,7 @@ impl TraceboxEngine {
             });
         }
 
-        // 5. 100ms Native Win32 Process Watchdog (5x faster than Python's 500ms loop!)
+        // 5. Event-Driven / PID-Diff Native Win32 Process Watchdog (EcoQoS / E-Core steered)
         if let Some(ref rt) = rt_opt {
             let eng = Arc::clone(self);
             let sd = Arc::clone(&shutdown);
@@ -595,15 +612,19 @@ impl TraceboxEngine {
                 while !sd.load(Ordering::Relaxed) {
                     let e = Arc::clone(&eng);
                     let _ = tokio::task::spawn_blocking(move || {
+                        if apply_background_ecore_priority() {
+                            e.eco_qos_applied.store(true, Ordering::Relaxed);
+                        }
                         e.run_watchdog_scan_sync();
                     })
                     .await;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let sleep_ms = if eng.etw.status().active { 500 } else { 250 };
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                 }
             });
         }
 
-        // 6. 1.5s Live Telemetry & WebSocket `metrics_tick` loop
+        // 6. Adaptive Live Telemetry & WebSocket `metrics_tick` loop (1.5s active UI / 5s idle tray)
         if let Some(ref rt) = rt_opt {
             let eng = Arc::clone(self);
             let sd = Arc::clone(&shutdown);
@@ -612,33 +633,41 @@ impl TraceboxEngine {
                 while !sd.load(Ordering::Relaxed) {
                     let e = Arc::clone(&eng);
                     let _ = tokio::task::spawn_blocking(move || {
+                        if apply_background_ecore_priority() {
+                            e.eco_qos_applied.store(true, Ordering::Relaxed);
+                        }
                         e.run_sensor_sample_sync(true);
                     })
                     .await;
-                    let ov = eng.build_overview();
-                    let latest_pt = ov
-                        .timeseries
-                        .last()
-                        .cloned()
-                        .unwrap_or_else(|| TimeseriesPoint {
-                            ts: utc_now_iso(),
-                            ..Default::default()
-                        });
-                    eng.broadcast(
-                        "metrics_tick",
-                        json!({
-                            "metrics": ov.metrics,
-                            "point": latest_pt,
-                            "kernel_posture": ov.kernel_posture,
-                            "frontier_status": ov.frontier_status,
-                        }),
-                    );
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let active_clients = eng.ws_tx.receiver_count();
+                    if active_clients > 0 {
+                        let ov = eng.build_overview();
+                        let latest_pt = ov
+                            .timeseries
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| TimeseriesPoint {
+                                ts: utc_now_iso(),
+                                ..Default::default()
+                            });
+                        eng.broadcast(
+                            "metrics_tick",
+                            json!({
+                                "metrics": ov.metrics,
+                                "point": latest_pt,
+                                "kernel_posture": ov.kernel_posture,
+                                "frontier_status": ov.frontier_status,
+                            }),
+                        );
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
                 }
             });
         }
 
-        // 7. 5s Kernel Intel, Authenticode batching, MalwareBazaar & SACL 4663 loop
+        // 7. 5s Kernel Intel, Authenticode batching, MalwareBazaar & SACL 4663 loop (E-Core steered)
         if let Some(ref rt) = rt_opt {
             let eng = Arc::clone(self);
             let sd = Arc::clone(&shutdown);
@@ -647,6 +676,9 @@ impl TraceboxEngine {
                 while !sd.load(Ordering::Relaxed) {
                     let e = Arc::clone(&eng);
                     let mb_candidates = tokio::task::spawn_blocking(move || {
+                        if apply_background_ecore_priority() {
+                            e.eco_qos_applied.store(true, Ordering::Relaxed);
+                        }
                         e.run_kernel_intel_cycle_sync(20, true)
                     })
                     .await
@@ -661,7 +693,7 @@ impl TraceboxEngine {
             });
         }
 
-        // 8. 15s Slow Sensors (DNS, EventLogs, NetPulse) + Full-Host VirtualQueryEx/In-RAM YARA-X + Unsigned YARA-X
+        // 8. 15s Slow Sensors + Dirty-Tracked GPU-PreFiltered In-RAM YARA-X Sweep (E-Core steered)
         if let Some(ref rt) = rt_opt {
             let eng = Arc::clone(self);
             let sd = Arc::clone(&shutdown);
@@ -672,8 +704,11 @@ impl TraceboxEngine {
                     tick = tick.wrapping_add(1);
                     let e = Arc::clone(&eng);
                     let _ = tokio::task::spawn_blocking(move || {
+                        if apply_background_ecore_priority() {
+                            e.eco_qos_applied.store(true, Ordering::Relaxed);
+                        }
                         e.refresh_slow_sensors_sync(true);
-                        e.run_memory_and_ram_yara_sweep_sync(24, true);
+                        e.run_memory_and_ram_yara_sweep_with_cache(24, true, true);
                         if tick.is_multiple_of(2) {
                             e.run_yarax_unsigned_scan_sync(8, true);
                         }
@@ -1186,7 +1221,22 @@ impl TraceboxEngine {
             return;
         }
 
-        // Fast process check against current snapshot + fresh sysinfo check for probe markers
+        // Fast Win32 Toolhelp32 PID-diff gate (<0.2 ms): skip full process/cmdline/socket
+        // sampling when no new PIDs spawned and the last full sweep was within 2 seconds.
+        if let Some(live_pids) = snapshot_live_pid_set() {
+            if let Ok(mut guard) = self.watchdog_known_pids.lock() {
+                let has_new_pid = live_pids.iter().any(|pid| !guard.0.contains(pid));
+                if !guard.0.is_empty() && !has_new_pid && guard.1.elapsed() < Duration::from_secs(2)
+                {
+                    self.watchdog_pid_diff_skips.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                guard.0 = live_pids;
+                guard.1 = Instant::now();
+            }
+        }
+
+        // Full process sample & policy evaluation when new PIDs appear or periodic 2s safety tick
         let procs = {
             let mut mon = match self.process_monitor.lock() {
                 Ok(m) => m,
@@ -2001,8 +2051,79 @@ impl TraceboxEngine {
         max_procs: usize,
         dispatch_alerts: bool,
     ) -> MemoryOverview {
+        self.run_memory_and_ram_yara_sweep_with_cache(max_procs, dispatch_alerts, false)
+    }
+
+    pub fn run_memory_and_ram_yara_sweep_with_cache(
+        self: &Arc<Self>,
+        max_procs: usize,
+        dispatch_alerts: bool,
+        use_dirty_cache: bool,
+    ) -> MemoryOverview {
         let procs = self.get_enriched_processes();
-        let overview = scan_priority_processes(&procs, max_procs, Some(&self.yarax));
+        let overview = if use_dirty_cache {
+            let now = Instant::now();
+            let mut dirty_procs: Vec<LiveProcess> = Vec::with_capacity(procs.len());
+            let mut reused_findings: Vec<MemoryScanResult> = Vec::new();
+            let live_pid_set: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+
+            if let Ok(mut cache) = self.memory_dirty_cache.lock() {
+                cache.retain(|pid, _| live_pid_set.contains(pid));
+                for p in &procs {
+                    let mem_bucket = (p.memory_mb * 2.0).round().max(0.0) as u64;
+                    if let Some((prev_bucket, ts, cached)) = cache.get(&p.pid) {
+                        let clean_cached = cached.error.is_none()
+                            && !cached.reflective_pe_detected
+                            && cached.unbacked_rwx_regions == 0
+                            && cached.suspicious_regions.is_empty();
+                        if clean_cached
+                            && *prev_bucket == mem_bucket
+                            && now.duration_since(*ts) < Duration::from_secs(90)
+                        {
+                            self.memory_dirty_hits.fetch_add(1, Ordering::Relaxed);
+                            reused_findings.push(cached.clone());
+                            continue;
+                        }
+                    }
+                    self.memory_dirty_misses.fetch_add(1, Ordering::Relaxed);
+                    dirty_procs.push(p.clone());
+                }
+            } else {
+                dirty_procs = procs.clone();
+            }
+
+            let mut fresh = scan_priority_processes_with_gpu(
+                &dirty_procs,
+                max_procs,
+                Some(&self.yarax),
+                Some(&self.gpu_compute),
+            );
+            if let Ok(mut cache) = self.memory_dirty_cache.lock() {
+                let mem_lookup: HashMap<u32, u64> = dirty_procs
+                    .iter()
+                    .map(|p| (p.pid, (p.memory_mb * 2.0).round().max(0.0) as u64))
+                    .collect();
+                for f in &fresh.findings {
+                    if let Some(&bucket) = mem_lookup.get(&f.pid) {
+                        cache.insert(f.pid, (bucket, now, f.clone()));
+                    }
+                }
+            }
+            for r in reused_findings {
+                if fresh.findings.len() < max_procs.clamp(1, 64) {
+                    fresh.findings.push(r);
+                }
+            }
+            fresh.scanned_processes = fresh.findings.len();
+            fresh
+        } else {
+            scan_priority_processes_with_gpu(
+                &procs,
+                max_procs,
+                Some(&self.yarax),
+                Some(&self.gpu_compute),
+            )
+        };
         self.provenance.ingest_memory_findings(&overview);
 
         for f in &overview.findings {
@@ -2103,7 +2224,9 @@ impl TraceboxEngine {
             if !fresh {
                 continue;
             }
-            let res = self.yarax.scan_file(Path::new(exe), Some(p.pid));
+            let res = self
+                .yarax
+                .scan_file_with_gpu(Path::new(exe), Some(p.pid), Some(&self.gpu_compute));
             scanned += res.scanned_files;
             self.record_yarax_matches(&res.matches, Some(p.pid), Some(&p.name), dispatch_alerts);
         }
@@ -3294,7 +3417,12 @@ impl TraceboxEngine {
             .find(|p| p.pid == pid)
             .map(|p| p.name)
             .unwrap_or_else(|| format!("PID {}", pid));
-        let res = scan_process_memory(pid, &proc_name, Some(&self.yarax));
+        let res = scan_process_memory_with_gpu(
+            pid,
+            &proc_name,
+            Some(&self.yarax),
+            Some(&self.gpu_compute),
+        );
         let single_ov = MemoryOverview {
             scanned_processes: 1,
             findings: vec![res.clone()],
@@ -3528,6 +3656,79 @@ impl TraceboxEngine {
             },
             details: Some(json!({ "pid": pid, "killed": killed })),
         })
+    }
+
+    pub fn get_cpu_efficiency_status(&self) -> CpuEfficiencyStatus {
+        let etw_on = self.etw.status().active;
+        let ws_clients = self.ws_tx.receiver_count();
+        CpuEfficiencyStatus {
+            eco_qos_applied: self.eco_qos_applied.load(Ordering::Relaxed),
+            thread_priority_mode: if self.eco_qos_applied.load(Ordering::Relaxed) {
+                "EcoQoS_ECore_BelowNormal".to_string()
+            } else {
+                "BelowNormal_Pending".to_string()
+            },
+            watchdog_mode: if etw_on {
+                "etw_event_driven_plus_pid_diff".to_string()
+            } else {
+                "toolhelp32_pid_diff".to_string()
+            },
+            watchdog_interval_ms: if etw_on { 500 } else { 250 },
+            watchdog_pid_diff_skips: self.watchdog_pid_diff_skips.load(Ordering::Relaxed),
+            ws_active_clients: ws_clients,
+            telemetry_interval_ms: if ws_clients > 0 { 1500 } else { 5000 },
+            memory_dirty_cache_hits: self.memory_dirty_hits.load(Ordering::Relaxed),
+            memory_dirty_cache_misses: self.memory_dirty_misses.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn get_gpu_compute_status(&self) -> GpuComputeStatus {
+        self.gpu_compute.status(self.get_cpu_efficiency_status())
+    }
+
+    pub fn set_gpu_compute_enabled(&self, enabled: bool) -> GpuComputeStatus {
+        self.gpu_compute.set_enabled(enabled);
+        self.gpu_compute.status(self.get_cpu_efficiency_status())
+    }
+
+    pub fn run_gpu_benchmark(&self, size_mb: usize) -> GpuBenchmarkResult {
+        self.gpu_compute.run_benchmark(size_mb)
+    }
+}
+
+/// Fast Win32 Toolhelp32 PID-set snapshot (`<0.2 ms`, zero command-line/memory/socket
+/// overhead) used to skip full process enumeration when no new processes spawned.
+fn snapshot_live_pid_set() -> Option<HashSet<u32>> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return None;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut pids = HashSet::with_capacity(256);
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    pids.insert(entry.th32ProcessID);
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            Some(pids)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 

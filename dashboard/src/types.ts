@@ -1679,3 +1679,52 @@ export interface EdrTelemetryScorecard {
   entries: EdrTelemetryEntry[]
   comparison_baseline: EdrBaselineComparison[]
 }
+
+export interface CpuEfficiencyStatus {
+  eco_qos_applied: boolean
+  thread_priority_mode: string
+  watchdog_mode: string
+  watchdog_interval_ms: number
+  watchdog_pid_diff_skips: number
+  ws_active_clients: number
+  telemetry_interval_ms: number
+  memory_dirty_cache_hits: number
+  memory_dirty_cache_misses: number
+}
+
+export interface GpuComputeStatus {
+  enabled: boolean
+  available: boolean
+  backend: string
+  adapter_name: string
+  vendor: string
+  dedicated_vram_mb: number
+  shader_model: string
+  min_offload_bytes: number
+  buffers_offloaded: number
+  cpu_fallback_buffers: number
+  total_bytes_gpu_scanned: number
+  total_mb_gpu_scanned: number
+  total_pages_gpu_scanned: number
+  pages_flagged_suspicious: number
+  yara_regions_prefiltered_skipped: number
+  last_dispatch_ms: number
+  avg_throughput_gbps: number
+  fallback_reason?: string | null
+  cpu_efficiency: CpuEfficiencyStatus
+}
+
+export interface GpuBenchmarkResult {
+  backend_used: string
+  adapter_name: string
+  payload_mb: number
+  page_count: number
+  gpu_elapsed_ms: number
+  cpu_elapsed_ms: number
+  speedup_ratio: number
+  gpu_throughput_gbps: number
+  cpu_throughput_gbps: number
+  max_entropy_delta: number
+  flags_exact_match: boolean
+  flagged_pages: number
+}

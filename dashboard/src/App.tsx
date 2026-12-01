@@ -72,6 +72,8 @@ import type {
   RuntimePolicy,
   SecuritySaclEvent,
   SensorStatusSnapshot,
+  GpuBenchmarkResult,
+  GpuComputeStatus,
   SigmaStatus,
   SplitProxyStatus,
   SplitProxyUpdateRequest,
@@ -293,6 +295,9 @@ export function App() {
   const [exportingForensics, setExportingForensics] = useState(false)
   const [edrTelemetry, setEdrTelemetry] = useState<EdrTelemetryScorecard | null>(null)
   const [loadingEdrTelemetry, setLoadingEdrTelemetry] = useState(false)
+  const [gpuStatus, setGpuStatus] = useState<GpuComputeStatus | null>(null)
+  const [gpuBenchmark, setGpuBenchmark] = useState<GpuBenchmarkResult | null>(null)
+  const [runningGpuBench, setRunningGpuBench] = useState(false)
 
   const [wsStatus, setWsStatus] = useState<'connected' | 'connecting' | 'disconnected'>('connecting')
   const [engineOffline, setEngineOffline] = useState(false)
@@ -700,6 +705,50 @@ export function App() {
     }
   }, [])
 
+  const refreshGpuStatus = useCallback(async () => {
+    try {
+      const st = await traceboxApi.getGpuStatus()
+      setGpuStatus(st)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const handleToggleGpu = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const st = await traceboxApi.toggleGpuCompute(enabled)
+        setGpuStatus(st)
+        pushToast(
+          'nominal',
+          enabled ? 'GPU Compute Offload Enabled' : 'GPU Compute Offload Paused',
+          `${st.adapter_name} (${st.backend})`,
+        )
+      } catch (err) {
+        pushToast('critical', 'GPU Toggle Failed', err instanceof Error ? err.message : String(err))
+      }
+    },
+    [pushToast],
+  )
+
+  const handleRunGpuBenchmark = useCallback(async () => {
+    setRunningGpuBench(true)
+    try {
+      const res = await traceboxApi.runGpuBenchmark(8)
+      setGpuBenchmark(res)
+      void refreshGpuStatus()
+      pushToast(
+        'nominal',
+        `GPU Benchmark Complete (${res.speedup_ratio.toFixed(1)}x vs CPU)`,
+        `${res.adapter_name}: ${res.payload_mb} MiB in ${res.gpu_elapsed_ms.toFixed(2)} ms (${res.gpu_throughput_gbps.toFixed(2)} GB/s)`,
+      )
+    } catch (err) {
+      pushToast('critical', 'GPU Benchmark Failed', err instanceof Error ? err.message : String(err))
+    } finally {
+      setRunningGpuBench(false)
+    }
+  }, [pushToast, refreshGpuStatus])
+
   const refreshEdrTelemetry = useCallback(async () => {
     setLoadingEdrTelemetry(true)
     try {
@@ -735,6 +784,7 @@ export function App() {
       refreshWfpStatus(),
       refreshEtwStatus(),
       refreshSensorStatus(),
+      refreshGpuStatus(),
       refreshByovdStatus(),
       refreshSurveillanceStatus(),
     ])
@@ -759,6 +809,7 @@ export function App() {
     refreshWfpStatus,
     refreshEtwStatus,
     refreshSensorStatus,
+    refreshGpuStatus,
     refreshByovdStatus,
     refreshSurveillanceStatus,
   ])
@@ -2312,6 +2363,7 @@ export function App() {
         sensorStatus={sensorStatus}
         byovdStatus={byovdStatus}
         surveillanceStatus={surveillanceStatus}
+        gpuStatus={gpuStatus}
         wsStatus={wsStatus}
         armedPolicyCount={armedPolicyCount}
         auditResult={auditResult}
@@ -2366,6 +2418,11 @@ export function App() {
             busyPid={busyPid}
             processIntegrity={processIntegrity}
             loadingIntegrity={loadingIntegrity}
+            gpuStatus={gpuStatus}
+            gpuBenchmark={gpuBenchmark}
+            runningGpuBench={runningGpuBench}
+            onToggleGpu={handleToggleGpu}
+            onRunGpuBenchmark={handleRunGpuBenchmark}
             onRefresh={refreshProcesses}
             onRefreshIntegrity={refreshProcessIntegrity}
             onSuspendPid={handleSuspendPid}

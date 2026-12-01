@@ -23,6 +23,7 @@ use serde_json::{json, Map, Value};
 use yara_x::{Compiler, MetaValue, Rules, Scanner, SourceCode};
 
 use crate::engine::blocker::is_pid_safe_to_inspect_or_contain;
+use crate::engine::gpu_compute::{GpuComputeEngine, MIN_GPU_OFFLOAD_BYTES};
 use crate::engine::sigmerge::sanitize_r5_text;
 use crate::engine::types::{
     utc_now_iso, AntiEvasionFinding, AntiEvasionOverview, LiveProcess, MemoryOverview,
@@ -429,6 +430,16 @@ impl YaraXEngine {
 
     /// Scan a single file on disk (up to 25 MB), excluding `tracebox.exe` itself.
     pub fn scan_file(&self, path: &Path, pid: Option<u32>) -> YaraXScanResult {
+        self.scan_file_with_gpu(path, pid, None)
+    }
+
+    /// Scan a single file on disk (up to 25 MB) with optional GPU compute pre-analysis.
+    pub fn scan_file_with_gpu(
+        &self,
+        path: &Path,
+        pid: Option<u32>,
+        gpu: Option<&GpuComputeEngine>,
+    ) -> YaraXScanResult {
         let t0 = Instant::now();
         let raw_target = path.to_string_lossy().trim().to_string();
         if raw_target.is_empty() {
@@ -518,6 +529,12 @@ impl YaraXEngine {
         let resolved = fs::canonicalize(path)
             .map(strip_verbatim_prefix)
             .unwrap_or_else(|_| raw_target);
+
+        if let Some(g) = gpu {
+            if bytes.len() >= MIN_GPU_OFFLOAD_BYTES {
+                let _ = g.analyze_buffer(&bytes);
+            }
+        }
 
         let matches = self.scan_bytes(&bytes, &resolved, pid);
         YaraXScanResult {
@@ -1350,6 +1367,7 @@ mod win32_mem {
         pid: u32,
         process_name: &str,
         yarax: Option<&YaraXEngine>,
+        gpu: Option<&GpuComputeEngine>,
     ) -> MemoryScanResult {
         let t0 = Instant::now();
         if pid == 0 {
@@ -1437,13 +1455,33 @@ mod win32_mem {
                         read_remote_bytes(handle, base_addr, ram_len)
                     };
                     if !ram_buf.is_empty() {
-                        let label = format!("ram:pid:{pid}@{hex_base}");
-                        let hits = yx.scan_bytes(&ram_buf, &label, Some(pid));
-                        for h in hits {
-                            if !region_yara_rules.contains(&h.rule) {
-                                region_yara_rules.push(h.rule.clone());
+                        let skip_yara = if let Some(g) = gpu {
+                            if ram_buf.len() >= MIN_GPU_OFFLOAD_BYTES {
+                                let pre = g.analyze_buffer(&ram_buf);
+                                let strictly_clean = !pre.warrants_deep_yara()
+                                    && base_protect != PAGE_EXECUTE_READWRITE
+                                    && !has_pe
+                                    && !has_sc
+                                    && insp.reflective_marker.is_none();
+                                if strictly_clean {
+                                    g.record_yara_skip();
+                                }
+                                strictly_clean
+                            } else {
+                                false
                             }
-                            yara_ram_hits.push(format!("{}@{hex_base}", h.rule));
+                        } else {
+                            false
+                        };
+                        if !skip_yara {
+                            let label = format!("ram:pid:{pid}@{hex_base}");
+                            let hits = yx.scan_bytes(&ram_buf, &label, Some(pid));
+                            for h in hits {
+                                if !region_yara_rules.contains(&h.rule) {
+                                    region_yara_rules.push(h.rule.clone());
+                                }
+                                yara_ram_hits.push(format!("{}@{hex_base}", h.rule));
+                            }
                         }
                     }
                 }
@@ -1588,6 +1626,7 @@ mod win32_mem {
         pid: u32,
         process_name: &str,
         _yarax: Option<&YaraXEngine>,
+        _gpu: Option<&GpuComputeEngine>,
     ) -> MemoryScanResult {
         let t0 = Instant::now();
         make_empty_memory_result(
@@ -1621,7 +1660,17 @@ pub fn scan_process_memory(
     process_name: &str,
     yarax: Option<&YaraXEngine>,
 ) -> MemoryScanResult {
-    win32_mem::scan_process_memory_impl(pid, process_name, yarax)
+    win32_mem::scan_process_memory_impl(pid, process_name, yarax, None)
+}
+
+/// Inspect a live Windows process with optional GPU compute pre-filtering.
+pub fn scan_process_memory_with_gpu(
+    pid: u32,
+    process_name: &str,
+    yarax: Option<&YaraXEngine>,
+    gpu: Option<&GpuComputeEngine>,
+) -> MemoryScanResult {
+    win32_mem::scan_process_memory_impl(pid, process_name, yarax, gpu)
 }
 
 fn candidate_priority_key(proc: &LiveProcess) -> (u8, i64, i64, i64, i64) {
@@ -1680,6 +1729,17 @@ pub fn scan_priority_processes(
     max_procs: usize,
     yarax: Option<&YaraXEngine>,
 ) -> MemoryOverview {
+    scan_priority_processes_with_gpu(processes, max_procs, yarax, None)
+}
+
+/// Prioritize and scan up to `max_procs` live processes with optional GPU compute
+/// entropy/signature pre-filtering before CPU YARA-X confirmation.
+pub fn scan_priority_processes_with_gpu(
+    processes: &[LiveProcess],
+    max_procs: usize,
+    yarax: Option<&YaraXEngine>,
+    gpu: Option<&GpuComputeEngine>,
+) -> MemoryOverview {
     let cap = if max_procs == 0 {
         24
     } else {
@@ -1710,7 +1770,7 @@ pub fn scan_priority_processes(
         if scanned_ok >= cap || attempts >= max_attempts {
             break;
         }
-        let res = scan_process_memory(proc.pid, &proc.name, yarax);
+        let res = scan_process_memory_with_gpu(proc.pid, &proc.name, yarax, gpu);
         if res.error.is_some() {
             continue;
         }

@@ -22,6 +22,8 @@ import {
   Terminal,
 } from 'lucide-react'
 import type {
+  GpuBenchmarkResult,
+  GpuComputeStatus,
   LiveProcess,
   MemoryScanResult,
   ProcessIntegrityVerdict,
@@ -44,6 +46,11 @@ interface RuntimeEdrTabProps {
   busyPid: number | null
   processIntegrity?: ProcessIntegrityVerdict[]
   loadingIntegrity?: boolean
+  gpuStatus?: GpuComputeStatus | null
+  gpuBenchmark?: GpuBenchmarkResult | null
+  runningGpuBench?: boolean
+  onToggleGpu?: (enabled: boolean) => Promise<void>
+  onRunGpuBenchmark?: () => Promise<void>
   onRefresh: () => Promise<void>
   onRefreshIntegrity?: () => Promise<void>
   onSuspendPid: (pid: number) => Promise<void>
@@ -109,6 +116,11 @@ export function RuntimeEdrTab({
   busyPid,
   processIntegrity = [],
   loadingIntegrity = false,
+  gpuStatus = null,
+  gpuBenchmark = null,
+  runningGpuBench = false,
+  onToggleGpu,
+  onRunGpuBenchmark,
   onRefresh,
   onRefreshIntegrity,
   onSuspendPid,
@@ -340,6 +352,75 @@ export function RuntimeEdrTab({
             </button>
           )}
         </div>
+
+        {/* Direct3D 11 GPU Compute Offload & Windows 11 EcoQoS E-Core Efficiency Strip */}
+        {gpuStatus && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E222A] bg-[#0B0D11] px-4 py-2 font-mono text-[10px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <Sparkles
+                className={`h-3.5 w-3.5 ${
+                  gpuStatus.available && gpuStatus.enabled ? 'text-[#6FB38E]' : 'text-zinc-500'
+                }`}
+              />
+              <span className="font-semibold tracking-wider text-zinc-300 uppercase">
+                GPU Compute &amp; EcoQoS:
+              </span>
+              <span
+                className={`rounded border px-1.5 py-0.5 tabular-nums ${
+                  gpuStatus.available && gpuStatus.enabled
+                    ? 'border-[#24382E] bg-[#141A17] text-[#6FB38E]'
+                    : 'border-[#22262E] bg-[#111317] text-zinc-400'
+                }`}
+              >
+                {gpuStatus.adapter_name}
+                {gpuStatus.dedicated_vram_mb > 0 ? ` · ${gpuStatus.dedicated_vram_mb} MiB` : ''}
+              </span>
+              <span className="rounded border border-[#22262E] bg-[#111317] px-1.5 py-0.5 text-zinc-400 tabular-nums">
+                {gpuStatus.total_mb_gpu_scanned.toFixed(1)} MiB OFFLOADED ·{' '}
+                {gpuStatus.yara_regions_prefiltered_skipped} YARA SKIPS
+              </span>
+              <span className="rounded border border-[#22262E] bg-[#111317] px-1.5 py-0.5 text-zinc-400 tabular-nums">
+                E-CORE {gpuStatus.cpu_efficiency.eco_qos_applied ? 'ECOQOS' : 'READY'} · PID-DIFF{' '}
+                {gpuStatus.cpu_efficiency.watchdog_pid_diff_skips} SKIPS · CACHE{' '}
+                {gpuStatus.cpu_efficiency.memory_dirty_cache_hits} HITS
+              </span>
+              {gpuBenchmark && (
+                <span className="rounded border border-[#24382E] bg-[#141A17] px-1.5 py-0.5 text-[#6FB38E] tabular-nums">
+                  BENCH {gpuBenchmark.payload_mb} MiB: {gpuBenchmark.gpu_elapsed_ms.toFixed(2)} ms (
+                  {gpuBenchmark.gpu_throughput_gbps.toFixed(2)} GB/s ·{' '}
+                  {gpuBenchmark.speedup_ratio.toFixed(1)}x vs CPU ·{' '}
+                  {gpuBenchmark.flags_exact_match ? 'EXACT' : 'DRIFT'})
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              {onToggleGpu && gpuStatus.available && (
+                <button
+                  type="button"
+                  onClick={() => void onToggleGpu(!gpuStatus.enabled)}
+                  className="rounded border border-[#2B303A] bg-[#181C23] px-2 py-0.5 text-[9.5px] text-zinc-200 hover:bg-[#222731] cursor-pointer"
+                >
+                  {gpuStatus.enabled ? 'GPU OFFLOAD: ON' : 'GPU OFFLOAD: OFF'}
+                </button>
+              )}
+              {onRunGpuBenchmark && (
+                <button
+                  type="button"
+                  disabled={runningGpuBench}
+                  onClick={() => void onRunGpuBenchmark()}
+                  className="flex items-center gap-1 rounded border border-[#24382E] bg-[#141A17] px-2 py-0.5 text-[9.5px] text-[#6FB38E] hover:bg-[#1A241F] disabled:opacity-50 cursor-pointer"
+                >
+                  {runningGpuBench ? (
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  ) : (
+                    <Play className="h-2.5 w-2.5" />
+                  )}
+                  <span>BENCH GPU (8 MiB)</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Searchable, Sortable High-Density Process Table */}
