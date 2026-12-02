@@ -424,6 +424,61 @@ pub fn extract_pe_original_filename(path: &str) -> Option<String> {
     }
 }
 
+/// Queries live Windows kernel VBS (`SecureKernelRunning`) and HVCI (`HvciEnabled`) status
+/// natively via `ntdll!NtQuerySystemInformation` (`SystemIsolatedUserModeInformation = 165`
+/// and `SystemCodeIntegrityInformation = 103`) without spawning PowerShell or requiring elevation.
+pub fn query_vbs_hvci_runtime() -> Option<(bool, bool)> {
+    #[cfg(not(windows))]
+    {
+        None
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
+
+        const SYSTEM_ISOLATED_USER_MODE_INFORMATION: i32 = 165;
+        const SYSTEM_CODEINTEGRITY_INFORMATION: i32 = 103;
+        const CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED: u32 = 0x0000_0400;
+
+        let mut ium_buf = [0u8; 16];
+        let mut ret_len: u32 = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_ISOLATED_USER_MODE_INFORMATION,
+                ium_buf.as_mut_ptr().cast(),
+                ium_buf.len() as u32,
+                &mut ret_len,
+            )
+        };
+        if status != 0 || ret_len == 0 {
+            return None;
+        }
+        let flags0 = ium_buf[0];
+        let vbs_running = (flags0 & 0x01) != 0;
+        let mut hvci_running = (flags0 & 0x02) != 0;
+
+        let mut ci_buf = [0u8; 8];
+        ci_buf[0..4].copy_from_slice(&8u32.to_le_bytes());
+        let mut ci_ret: u32 = 0;
+        let ci_status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_CODEINTEGRITY_INFORMATION,
+                ci_buf.as_mut_ptr().cast(),
+                ci_buf.len() as u32,
+                &mut ci_ret,
+            )
+        };
+        if ci_status == 0 && ci_ret >= 8 {
+            let ci_options = u32::from_le_bytes([ci_buf[4], ci_buf[5], ci_buf[6], ci_buf[7]]);
+            if (ci_options & CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED) != 0 {
+                hvci_running = true;
+            }
+        }
+
+        Some((vbs_running, hvci_running))
+    }
+}
+
 /// Audits HVCI, VBS, Microsoft Vulnerable Driver Blocklist, and WDAC `SiPolicy.p7b` / `.cip` files.
 pub fn audit_wdac_posture() -> WdacAuditPosture {
     #[cfg(not(windows))]
@@ -435,14 +490,17 @@ pub fn audit_wdac_posture() -> WdacAuditPosture {
     }
     #[cfg(windows)]
     {
-        let hvci_enabled = read_reg_u32_hklm(
-            r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
-            "Enabled",
-        ) == Some(1);
-        let vbs_enabled = read_reg_u32_hklm(
-            r"SYSTEM\CurrentControlSet\Control\DeviceGuard",
-            "EnableVirtualizationBasedSecurity",
-        ) == Some(1);
+        let (runtime_vbs, runtime_hvci) = query_vbs_hvci_runtime().unwrap_or((false, false));
+        let hvci_enabled = runtime_hvci
+            || read_reg_u32_hklm(
+                r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+                "Enabled",
+            ) == Some(1);
+        let vbs_enabled = runtime_vbs
+            || read_reg_u32_hklm(
+                r"SYSTEM\CurrentControlSet\Control\DeviceGuard",
+                "EnableVirtualizationBasedSecurity",
+            ) == Some(1);
         let vulnerable_driver_blocklist_enabled = read_reg_u32_hklm(
             r"SYSTEM\CurrentControlSet\Control\CI\Config",
             "VulnerableDriverBlocklistEnable",
@@ -1272,5 +1330,25 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("Alice"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vbs_runtime_query_aligns_with_audit_wdac_posture() {
+        let posture = audit_wdac_posture();
+        if let Some((runtime_vbs, runtime_hvci)) = query_vbs_hvci_runtime() {
+            if runtime_vbs {
+                assert!(
+                    posture.vbs_enabled,
+                    "audit_wdac_posture().vbs_enabled must be true whenever kernel VBS is running"
+                );
+            }
+            if runtime_hvci {
+                assert!(
+                    posture.hvci_enabled,
+                    "audit_wdac_posture().hvci_enabled must be true whenever kernel HVCI is running"
+                );
+            }
+        }
     }
 }

@@ -1,4 +1,5 @@
 use crate::engine::blocker::{is_protected_pid, is_windows_admin};
+use crate::engine::process_integrity::verify_authenticode_native;
 use crate::engine::store::LiveStore;
 use crate::engine::types::{BinaryIntelRecord, HostInfo, ListeningPort, LiveProcess};
 use netstat2::{
@@ -7,23 +8,15 @@ use netstat2::{
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use sysinfo::{
     Networks, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind, Users,
 };
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-const AUTH_TIMEOUT_SECS: u64 = 6;
 const MALWAREBAZAAR_TIMEOUT_SECS: u64 = 4;
 const MALWAREBAZAAR_API_URL: &str = "https://mb-api.abuse.ch/api/v1/";
 const MAX_SIGNED_HASH_BYTES: u64 = 64 * 1024 * 1024;
@@ -122,34 +115,6 @@ const LOLBIN_SCRIPT_CHILDREN: &[&str] = &[
     "rundll32.exe",
     "regsvr32.exe",
 ];
-
-const PS_BATCH_AUTH_SCRIPT: &str = r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$raw = [Console]::In.ReadToEnd()
-if (-not $raw -or -not $raw.Trim()) {
-  '[]'
-  exit 0
-}
-$paths = $raw | ConvertFrom-Json
-if ($paths -is [string]) { $paths = @($paths) }
-$out = foreach ($p in $paths) {
-  try {
-    $s = Get-AuthenticodeSignature -LiteralPath $p -ErrorAction Stop
-    [PSCustomObject]@{
-      path    = [string]$p
-      status  = [string]$s.Status
-      subject = if ($s.SignerCertificate) { [string]$s.SignerCertificate.Subject } else { '' }
-    }
-  } catch {
-    [PSCustomObject]@{
-      path    = [string]$p
-      status  = 'Error'
-      subject = ''
-    }
-  }
-}
-@($out) | ConvertTo-Json -Compress -Depth 3
-"#;
 
 #[derive(Debug, Clone, Default)]
 pub struct ProcessSample {
@@ -1120,107 +1085,31 @@ fn batch_authenticode_windows(paths: &[String]) -> HashMap<String, (String, Stri
         return out;
     }
 
-    let Ok(stdin_json) = serde_json::to_string(paths) else {
-        return out;
-    };
-
-    let mut cmd = Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        PS_BATCH_AUTH_SCRIPT,
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let Ok(mut child) = cmd.spawn() else {
-        return out;
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let payload = stdin_json.into_bytes();
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&payload);
-            let _ = stdin.flush();
-        });
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(AUTH_TIMEOUT_SECS);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return out;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                return out;
-            }
-        }
-    }
-
-    let Ok(output) = child.wait_with_output() else {
-        return out;
-    };
-    let raw_stdout = String::from_utf8_lossy(&output.stdout);
-    let trimmed = raw_stdout.trim().trim_start_matches('\u{feff}');
-    if trimmed.is_empty() {
-        return out;
-    }
-
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return out;
-    };
-
-    let items: Vec<&serde_json::Value> = match &parsed {
-        serde_json::Value::Array(arr) => arr.iter().collect(),
-        serde_json::Value::Object(_) => vec![&parsed],
-        _ => Vec::new(),
-    };
-
-    for item in items {
-        let Some(obj) = item.as_object() else {
+    // Native in-process Win32 WinVerifyTrust + SHA-256/SHA-1 CryptCATAdmin catalog verification.
+    // Eliminates PowerShell subprocess spawns, cold-start timeouts on CI runners, and self-detection noise.
+    for path in paths {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
             continue;
+        }
+        let (valid, raw_status, signer_cn) = verify_authenticode_native(trimmed);
+        let mapped_status = if valid {
+            "Valid".to_string()
+        } else if raw_status == "UNSIGNED"
+            || raw_status.starts_with("UNTRUSTED_")
+            || raw_status.starts_with("CATALOG_STATUS_")
+        {
+            "NotSigned".to_string()
+        } else {
+            "Unknown".to_string()
         };
-        let p = obj
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        if p.is_empty() {
-            continue;
-        }
-        let status = obj
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let subject = obj
-            .get("subject")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        out.insert(p.to_ascii_lowercase(), (status, subject));
+        out.insert(trimmed.to_ascii_lowercase(), (mapped_status, signer_cn));
     }
     out
 }
 
-/// Verify Authenticode signatures (hidden batched PowerShell) and pure-Rust SHA-256 digests
-/// for executable paths, caching every verified binary permanently in `LiveStore` by `(exe, mtime, size)`.
+/// Verify Authenticode signatures (native Win32 WinVerifyTrust + CryptCATAdmin) and pure-Rust SHA-256
+/// digests for executable paths, caching every verified binary permanently in `LiveStore` by `(exe, mtime, size)`.
 pub fn inspect_binaries_batch(
     store: &LiveStore,
     exe_paths: &[String],

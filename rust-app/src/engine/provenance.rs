@@ -100,6 +100,7 @@ const TRACEBOX_INTERNAL_CMD_MARKERS: &[&str] = &[
     "get-authenticodesignature",
     "win32_deviceguard",
     "security-tail-daemon.ps1",
+    "tracebox.security.monitor",
     "microsoft-windows-sysmon/operational",
     "microsoft-windows-powershell/operational",
 ];
@@ -2232,7 +2233,12 @@ impl CausalProvenanceGraph {
         }
 
         for (&pid, &p) in &by_pid {
-            if pid == g.own_pid || p.name.trim().is_empty() {
+            if pid == g.own_pid
+                || p.ppid == g.own_pid
+                || crate::engine::is_internal_child_pid(pid)
+                || crate::engine::is_internal_child_pid(p.ppid)
+                || p.name.trim().is_empty()
+            {
                 continue;
             }
             let parent_name = if !p.parent_name.trim().is_empty() {
@@ -2478,7 +2484,14 @@ impl CausalProvenanceGraph {
                 continue;
             }
 
-            if ev.pid == Some(g.own_pid) || ev.parent_pid == Some(g.own_pid) {
+            if ev.pid == Some(g.own_pid)
+                || ev.parent_pid == Some(g.own_pid)
+                || ev.pid.is_some_and(crate::engine::is_internal_child_pid)
+                || ev
+                    .parent_pid
+                    .is_some_and(crate::engine::is_internal_child_pid)
+                || crate::engine::is_tracebox_internal_script(&ev.command_line)
+            {
                 continue;
             }
 
@@ -2986,7 +2999,7 @@ impl CausalProvenanceGraph {
         let Ok(mut g) = self.inner.lock() else {
             return;
         };
-        if ev.pid == 0 || ev.pid == g.own_pid {
+        if ev.pid == 0 || ev.pid == g.own_pid || crate::engine::is_internal_child_pid(ev.pid) {
             return;
         }
         let ts = if ev.ts.trim().is_empty() {
@@ -3001,7 +3014,13 @@ impl CausalProvenanceGraph {
                 image_name,
                 command_line,
             } => {
-                if *child_pid == 0 || *child_pid == g.own_pid {
+                if *child_pid == 0
+                    || *child_pid == g.own_pid
+                    || *parent_pid == g.own_pid
+                    || crate::engine::is_internal_child_pid(*child_pid)
+                    || crate::engine::is_internal_child_pid(*parent_pid)
+                    || crate::engine::is_tracebox_internal_script(command_line)
+                {
                     return;
                 }
                 let child_id = format!("proc:{child_pid}");

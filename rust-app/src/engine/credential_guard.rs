@@ -1971,6 +1971,23 @@ fn vault_matches_path(vault: &InternalVault, candidate_norm: &str) -> bool {
 }
 
 fn is_dev_ai_non_credential_artifact(rel_norm: &str) -> bool {
+    let base = extract_basename(rel_norm).to_ascii_lowercase();
+    const PROTECTED_CREDENTIAL_FILES: &[&str] = &[
+        "oauth_creds.json",
+        "google_accounts.json",
+        "settings.json",
+        "credentials.json",
+        "auth.json",
+        "token.json",
+        "mcp_config.json",
+        ".env",
+    ];
+    if PROTECTED_CREDENTIAL_FILES.contains(&base.as_str()) {
+        return false;
+    }
+    if base == "conversation_summaries.db" {
+        return true;
+    }
     let wrapped = format!("\\{rel_norm}\\");
     const IGNORED_SEGMENTS: &[&str] = &[
         "\\brain\\",
@@ -1990,6 +2007,7 @@ fn is_dev_ai_non_credential_artifact(rel_norm: &str) -> bool {
         "\\implicit\\",
         "\\extensions\\",
         "\\telemetry\\",
+        "\\antigravity\\",
     ];
     if IGNORED_SEGMENTS.iter().any(|seg| wrapped.contains(seg)) {
         return true;
@@ -2866,8 +2884,8 @@ mod tests {
 
     #[test]
     fn dev_ai_dir_vault_ignores_session_logs_but_catches_oauth_creds() {
-        let vault = WatchedVault {
-            target: CredentialVaultTarget {
+        let vault = InternalVault {
+            target: VaultTarget {
                 id: "gemini_dir".to_string(),
                 name: "Gemini CLI Credentials (~/.gemini)".to_string(),
                 category: "dev_ai".to_string(),
@@ -2888,6 +2906,22 @@ mod tests {
         assert!(vault_matches_path(
             &vault,
             &normalize_win_path(r"C:\Users\Analyst\.gemini\google_accounts.json")
+        ));
+        assert!(vault_matches_path(
+            &vault,
+            &normalize_win_path(r"C:\Users\Analyst\.gemini\settings.json")
+        ));
+        assert!(vault_matches_path(
+            &vault,
+            &normalize_win_path(r"C:\Users\Analyst\.gemini\antigravity\mcp_config.json")
+        ));
+        assert!(!vault_matches_path(
+            &vault,
+            &normalize_win_path(r"C:\Users\Analyst\.gemini\antigravity\conversation_summaries.db")
+        ));
+        assert!(!vault_matches_path(
+            &vault,
+            &normalize_win_path(r"C:\Users\Analyst\.gemini\antigravity\session_state.db")
         ));
         assert!(!vault_matches_path(
             &vault,

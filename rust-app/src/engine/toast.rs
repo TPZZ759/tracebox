@@ -237,6 +237,7 @@ fn run_hidden_toast_powershell(script: &str, timeout: Duration) -> Result<(), St
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn hidden PowerShell for toast: {e}"))?;
+    crate::engine::register_internal_child_pid(child.id());
 
     let deadline = Instant::now() + timeout;
     loop {

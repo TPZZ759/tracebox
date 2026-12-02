@@ -261,6 +261,7 @@ fn run_batched_ps_scan() -> PsBatchData {
             Ok(c) => c,
             Err(_) => return PsBatchData::default(),
         };
+        crate::engine::register_internal_child_pid(child.id());
 
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
@@ -1153,19 +1154,26 @@ fn audit_host_hardening(
     #[cfg(not(windows))]
     let secure_boot_on = false;
 
+    let wdac_posture = crate::engine::byovd::audit_wdac_posture();
+    let runtime_vbs = crate::engine::byovd::query_vbs_hvci_runtime()
+        .map(|(vbs, _)| vbs)
+        .unwrap_or(false);
     let mut vbs_status = ps_data.vbs_status.unwrap_or(0);
+    if vbs_status < 2 && runtime_vbs {
+        vbs_status = 2;
+    }
     #[cfg(windows)]
     if vbs_status == 0
-        && win_os::read_reg_u32(
-            winreg::enums::HKEY_LOCAL_MACHINE,
-            r"SYSTEM\CurrentControlSet\Control\DeviceGuard",
-            "EnableVirtualizationBasedSecurity",
-        ) == Some(1)
+        && (wdac_posture.vbs_enabled
+            || win_os::read_reg_u32(
+                winreg::enums::HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\DeviceGuard",
+                "EnableVirtualizationBasedSecurity",
+            ) == Some(1))
     {
         vbs_status = 1;
     }
     let vbs_running = vbs_status == 2;
-    let wdac_posture = crate::engine::byovd::audit_wdac_posture();
     let sb_vbs_passed = secure_boot_on && vbs_running;
     checks.push(HardeningCheck {
         id: "secure_boot_vbs".to_string(),
